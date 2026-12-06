@@ -1186,6 +1186,35 @@ pub(crate) fn uav_fold() -> bool {
     *ON.get_or_init(|| std::env::var("DARNER_UAV_FOLD").as_deref() == Ok("1"))
 }
 
+/// Deduplicates `kind == 2` (UAV) barriers within a single `ResourceBarrier`
+/// batch when [`uav_fold`] is off, strictly preserving relative order:
+/// non-UAV barriers and retained UAV barriers stay in their original positions;
+/// the first global UAV barrier (`first.is_null()`) is kept in-place and
+/// subsumes any later UAV barriers in the batch; duplicate resource-scoped UAV
+/// barriers are dropped in first-seen order. Returns `(len, append_global)`,
+/// where `append_global` is true only when `add_global` is set and the batch
+/// did not already contain a global UAV barrier.
+fn dedup_uavs(host: &mut [Barrier], add_global: bool) -> (usize, bool) {
+    let mut seen_global = false;
+    let mut n = 0;
+    for i in 0..host.len() {
+        let b = host[i];
+        if b.kind == 2 {
+            if seen_global {
+                continue;
+            }
+            if b.first.is_null() {
+                seen_global = true;
+            } else if host[..n].iter().any(|prev| prev.kind == 2 && prev.first == b.first) {
+                continue;
+            }
+        }
+        host[n] = b;
+        n += 1;
+    }
+    (n, add_global && !seen_global)
+}
+
 /// Leaves out the unordered access barriers of `host` that `wrote` (a
 /// shader, copy or clear since the last full wait) and `all` (a wait for
 /// every resource asked for besides) make needless, keeping the rest in
@@ -1240,7 +1269,7 @@ fn uav_waits(this: This, list: &crate::host::HostList, host: &mut [Barrier], on_
         if all {
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        return (host.len(), all);
+        return dedup_uavs(host, all);
     }
     let (n, all) = fold_uavs(host, wrote, on_buffers);
     let all = all && (n > 0 || !wait_shared(list));
@@ -1252,6 +1281,30 @@ fn uav_waits(this: This, list: &crate::host::HostList, host: &mut [Barrier], on_
         }
     }
     (n, all)
+}
+
+/// Borrows a reusable per-thread `Vec<Barrier>` for `barrier`, clearing it on
+/// exit (even on unwind) while preserving its capacity.
+#[cfg(windows)]
+fn with_host_barriers<R>(f: impl FnOnce(&mut Vec<Barrier>) -> R) -> R {
+    struct Clear<'a>(&'a mut Vec<Barrier>);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+        }
+    }
+    thread_local! {
+        static HOST_BARRIERS: std::cell::RefCell<Vec<Barrier>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    HOST_BARRIERS.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let buf = Clear(&mut guard);
+            f(buf.0)
+        } else {
+            let mut fallback = Vec::new();
+            f(&mut fallback)
+        }
+    })
 }
 
 /// Returns the console's barrier "actions" (none).
@@ -1293,19 +1346,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // With `DARNER_NARROW_BARRIERS` (`legacy`), skip read-only buffer
         // transitions and split-barrier begins, and scope write-involving
         // buffer barriers to all overlapping host buffer copies.
-        if crate::host::place::narrow_legacy() {
-            let mut host: Vec<Barrier> = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b))
-                .collect();
+        if !barriers.is_empty() && crate::host::place::narrow_legacy() {
+            let mut scratch = bar_scratch::take();
+            let crate::list::bar_scratch::BarScratch {
+                uavs: host,
+                buffers: enhanced_bufs,
+                seen_ptrs: seen_bufs,
+                ..
+            } = &mut *scratch;
+            host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
             use std::sync::atomic::Ordering::Relaxed;
             use windows::Win32::Graphics::Direct3D12::*;
             use windows::core::Interface;
             const BEGIN_ONLY: u32 = 1;
             let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
             let (mut skipped, mut narrowed, mut need_global) = (0u64, 0u64, false);
-            let mut enhanced_bufs: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
-            let mut seen_bufs: Vec<This> = Vec::new();
             for b in barriers {
                 if b.kind == 1 || b.first.is_null() {
                     continue;
@@ -1375,7 +1430,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 } else {
                     false
                 };
-                for b in &mut enhanced_bufs {
+                for mut b in enhanced_bufs.drain(..) {
                     // SAFETY: each entry was created with `ManuallyDrop::new(Some(clone))` once.
                     unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
                 }
@@ -1389,21 +1444,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
-            submit(&host);
-        } else {
+            submit(host);
+        } else if !barriers.is_empty() {
             // Every other batch goes through one list, short ones too: with
             // the second wave, a stack array for short batches made foliage
             // vanish. Seen in play, not yet understood.
-            let mut host: Vec<Barrier> = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b))
-                .collect();
-            let (kept, all) = uav_waits(this, list, &mut host, on_buffers);
-            host.truncate(kept);
-            if all {
-                host.push(UAV_BARRIER);
-            }
-            submit(&host);
+            with_host_barriers(|host| {
+                host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
+                let (kept, all) = uav_waits(this, list, host, on_buffers);
+                host.truncate(kept);
+                if all {
+                    host.push(UAV_BARRIER);
+                }
+                submit(host);
+            });
         }
         // Mode 2: activations of aliased textures after the batch's own
         // transitions (`crate::alias_rt::strict`).
@@ -4019,6 +4073,7 @@ mod bar_scratch {
         pub(super) buffers: Vec<D3D12_BUFFER_BARRIER>,
         pub(super) kept: Vec<ID3D12Resource>,
         pub(super) seen: Vec<(This, u32, u32)>,
+        pub(super) seen_ptrs: Vec<This>,
         pub(super) uavs: Vec<Barrier>,
         pub(super) groups: Vec<D3D12_BARRIER_GROUP>,
     }
@@ -4041,6 +4096,7 @@ mod bar_scratch {
             self.globals.clear();
             self.kept.clear();
             self.seen.clear();
+            self.seen_ptrs.clear();
             self.uavs.clear();
             self.groups.clear();
         }
@@ -4593,6 +4649,46 @@ mod tests {
         let mut host = [on(2), UAV_BARRIER, moved(1)];
         let (n, all) = fold_uavs(&mut host, false, true);
         assert_eq!((kinds(&host[..n]), all), (vec![(0, 1)], false));
+    }
+
+    #[test]
+    fn uav_barriers_dedup_within_batch() {
+        let on = |r: usize| Barrier { first: r as This, ..UAV_BARRIER };
+        let moved = |r: usize| Barrier { kind: 0, first: r as This, ..UAV_BARRIER };
+        let alias = |r: usize| Barrier { kind: 1, first: r as This, ..UAV_BARRIER };
+        let kinds = |host: &[Barrier]| host.iter().map(|b| (b.kind, b.first as usize)).collect::<Vec<_>>();
+
+        // Duplicate resource-scoped UAVs collapse in first-seen order while preserving transitions/aliasing.
+        let mut host = [moved(1), on(2), alias(5), on(3), on(2), moved(4), on(3)];
+        let (n, all) = dedup_uavs(&mut host, false);
+        assert_eq!(
+            (kinds(&host[..n]), all),
+            (vec![(0, 1), (2, 2), (1, 5), (2, 3), (0, 4)], false)
+        );
+
+        // Global UAV stays at its original position (never moved past aliasing/transition);
+        // UAVs before it stay in-place, UAVs after it are dropped, and `add_global` does not duplicate it.
+        let mut host = [moved(1), on(2), UAV_BARRIER, on(3), UAV_BARRIER, alias(6), on(7), moved(4)];
+        let (n, all) = dedup_uavs(&mut host, false);
+        assert_eq!(
+            (kinds(&host[..n]), all),
+            (vec![(0, 1), (2, 2), (2, 0), (1, 6), (0, 4)], false)
+        );
+
+        // Exact mixed sequence that exposed relocation: [UAV(NULL), Aliasing] keeps UAV(NULL) first.
+        let mut host = [UAV_BARRIER, alias(1)];
+        let (n, all) = dedup_uavs(&mut host, true);
+        assert_eq!((kinds(&host[..n]), all), (vec![(2, 0), (1, 1)], false));
+
+        // `add_global` preserves existing resource-scoped UAVs in-place and appends a global UAV only when none was seen.
+        let mut host = [on(2), alias(1), on(2)];
+        let (n, all) = dedup_uavs(&mut host, true);
+        assert_eq!((kinds(&host[..n]), all), (vec![(2, 2), (1, 1)], true));
+
+        // Empty batch stays empty (and respects `add_global`).
+        let mut empty: [Barrier; 0] = [];
+        assert_eq!(dedup_uavs(&mut empty, false), (0, false));
+        assert_eq!(dedup_uavs(&mut empty, true), (0, true));
     }
     use crate::object::slot;
 
@@ -5396,9 +5492,127 @@ mod bar_scratch_tests {
             panic!("a barrier that failed");
         }));
         let mut g = bar_scratch::take();
-        assert!(g.buffers.is_empty() && g.globals.is_empty() && g.uavs.is_empty());
+        assert!(g.buffers.is_empty() && g.globals.is_empty() && g.uavs.is_empty() && g.seen_ptrs.is_empty());
         g.buffers.push(buffer_barrier());
         g.clear();
+    }
+
+    #[test]
+    fn legacy_barrier_scratch_reuses_capacity_across_calls() {
+        let mut s = BarScratch::default();
+        for i in 1..=8 {
+            s.uavs.push(super::Barrier { first: i as super::This, ..super::UAV_BARRIER });
+            s.seen_ptrs.push(i as super::This);
+        }
+        let uav_cap = s.uavs.capacity();
+        let seen_cap = s.seen_ptrs.capacity();
+        s.clear();
+        assert!(s.uavs.is_empty() && s.seen_ptrs.is_empty());
+        assert_eq!(s.uavs.capacity(), uav_cap);
+        assert_eq!(s.seen_ptrs.capacity(), seen_cap);
+
+        let initial_cap = {
+            let mut g = bar_scratch::take();
+            for i in 1..=16 {
+                g.uavs.push(super::Barrier { first: i as super::This, ..super::UAV_BARRIER });
+            }
+            g.uavs.capacity()
+        };
+        let g = bar_scratch::take();
+        assert!(g.uavs.is_empty());
+        assert!(g.uavs.capacity() >= initial_cap);
+    }
+
+    #[test]
+    fn host_barriers_scratch_reuses_capacity_and_handles_reentrancy_and_panic() {
+        let cap = super::with_host_barriers(|host| {
+            assert!(host.is_empty());
+            for i in 1..=16 {
+                host.push(super::Barrier { first: i as super::This, ..super::UAV_BARRIER });
+            }
+            host.capacity()
+        });
+        super::with_host_barriers(|host| {
+            assert!(host.is_empty());
+            assert!(host.capacity() >= cap);
+            // Re-entrant call falls back safely without panicking.
+            super::with_host_barriers(|inner| {
+                assert!(inner.is_empty());
+                inner.push(super::UAV_BARRIER);
+                assert_eq!(inner.len(), 1);
+            });
+            assert!(host.is_empty());
+        });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::with_host_barriers(|host| {
+                host.push(super::UAV_BARRIER);
+                panic!("simulated barrier panic");
+            });
+        }));
+        super::with_host_barriers(|host| {
+            assert!(host.is_empty());
+            assert!(host.capacity() >= cap);
+        });
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: cargo test --release --locked -p darner-gpu --lib bar_scratch_tests::barrier_scratch_reuse_bench -- --ignored --nocapture"]
+    fn barrier_scratch_reuse_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CALLS: usize = 1_000_000;
+        let input = [
+            super::Barrier { kind: 0, flags: 0, first: 0x1000 as super::This, second: 0, last: 8 },
+            super::Barrier { kind: 0, flags: 0, first: 0x2000 as super::This, second: 0, last: 8 },
+            super::UAV_BARRIER,
+            super::Barrier { kind: 0, flags: 0, first: 0x3000 as super::This, second: 4, last: 1 },
+        ];
+
+        // Warm up thread-local scratch once.
+        super::with_host_barriers(|host| {
+            host.extend(input.iter().copied());
+        });
+
+        let t_alloc = Instant::now();
+        let mut sum_alloc = 0usize;
+        for _ in 0..CALLS {
+            let mut host: Vec<super::Barrier> = black_box(input.as_slice()).to_vec();
+            let (kept, all) = super::fold_uavs(&mut host, true, false);
+            host.truncate(kept);
+            if all {
+                host.push(super::UAV_BARRIER);
+            }
+            black_box(host.as_ptr());
+            sum_alloc = sum_alloc.wrapping_add(black_box(host.len()));
+        }
+        let d_alloc = t_alloc.elapsed();
+
+        let t_reuse = Instant::now();
+        let mut sum_reuse = 0usize;
+        for _ in 0..CALLS {
+            super::with_host_barriers(|host| {
+                host.extend(black_box(&input).iter().copied());
+                let (kept, all) = super::fold_uavs(host, true, false);
+                host.truncate(kept);
+                if all {
+                    host.push(super::UAV_BARRIER);
+                }
+                black_box(host.as_ptr());
+                sum_reuse = sum_reuse.wrapping_add(black_box(host.len()));
+            });
+        }
+        let d_reuse = t_reuse.elapsed();
+
+        assert_eq!(sum_alloc, sum_reuse);
+        println!(
+            "barrier scratch bench ({CALLS} calls): fresh Vec = {:.2} ms ({:.1} ns/call), with_host_barriers = {:.2} ms ({:.1} ns/call), speedup = {:.2}x",
+            d_alloc.as_secs_f64() * 1e3,
+            d_alloc.as_secs_f64() * 1e9 / CALLS as f64,
+            d_reuse.as_secs_f64() * 1e3,
+            d_reuse.as_secs_f64() * 1e9 / CALLS as f64,
+            d_alloc.as_secs_f64() / d_reuse.as_secs_f64().max(1e-9),
+        );
     }
 }
 

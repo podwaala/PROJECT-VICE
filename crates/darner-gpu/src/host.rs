@@ -5833,6 +5833,27 @@ impl Deferred {
         self.filled.clear();
         self.constants.clear();
     }
+
+    fn schedule_refresh(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (ptr, address, len);
+        if !self.refreshed.insert(key) {
+            return;
+        }
+        if len > 0 && refresh_within() {
+            let end = address.saturating_add(len);
+            let spans = self.refreshed_spans.entry(ptr).or_default();
+            if refresh_within_covers_or_insert(spans, address, end) {
+                return;
+            }
+        }
+        self.copies.push(Step::Refresh(shadow.clone(), address, len));
+    }
     /// Clears all recorded entries while preserving heap allocations for reuse.
     fn clear(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
@@ -14791,22 +14812,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        let mut deferred = self.deferred();
-        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-        let key = (ptr, address, len);
-        if !deferred.refreshed.insert(key) {
-            return;
-        }
-        if len > 0 && refresh_within() {
-            let end = address.saturating_add(len);
-            let spans = deferred.refreshed_spans.entry(ptr).or_default();
-            if refresh_within_covers_or_insert(spans, address, end) {
-                return;
-            }
-        }
-        deferred
-            .copies
-            .push(Step::Refresh(shadow.clone(), address, len));
+        self.deferred().schedule_refresh(shadow, address, len);
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -24492,6 +24498,32 @@ void main(uint3 tid : SV_DispatchThreadID) {
         assert!(!refresh_within_covers_or_insert(&mut spans, 0x2800, 0x5200));
         assert_eq!(spans, vec![(0x1000, 0x6000)]);
         assert!(refresh_within_covers_or_insert(&mut spans, 0x1000, 0x6000));
+    }
+
+    #[test]
+    fn defer_refresh_deduplicates_repeated_range_within_recording() {
+        use super::{Deferred, Step};
+        use crate::shadow::Shadow;
+        use std::sync::Arc;
+
+        let mut deferred = Deferred::default();
+        let start = 0x1_0000_0000usize;
+        let a = Shadow::unbacked(start as u64, std::ptr::null_mut(), 4096, true);
+        let b = Shadow::unbacked(start as u64, std::ptr::null_mut(), 4096, true);
+
+        deferred.schedule_refresh(&a, start, 256);
+        deferred.schedule_refresh(&a, start, 256);
+        assert_eq!(deferred.copies.len(), 1);
+
+        deferred.schedule_refresh(&a, start + 256, 256);
+        deferred.schedule_refresh(&b, start, 256);
+        assert_eq!(deferred.copies.len(), 3);
+        assert!(matches!(&deferred.copies[0], Step::Refresh(s, addr, 256) if Arc::ptr_eq(s, &a) && *addr == start));
+
+        // A title write invalidates prior refresh tracking within the recording.
+        deferred.title_written();
+        deferred.schedule_refresh(&a, start, 256);
+        assert_eq!(deferred.copies.len(), 4);
     }
 }
 

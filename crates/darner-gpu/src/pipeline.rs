@@ -254,18 +254,37 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
-    use darner_shader::{Container, FourCC, HwStage};
+    use darner_shader::HwStage;
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    let crate::shader_cache::CachedShader { host, meta } =
+        crate::shader_cache::host_shader_with_meta(container, masked)?;
+    let tables = crate::draw::TablePlan::new(&meta.used, &host.root_indexed_views);
+    crate::hwrt::note_program(container, &host.ray_queries);
+    let mesh_requires_link = host.stage == HwStage::Ms
+        && darner_shader::emit::mesh_link_enabled()
+        && darner_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
+    Ok(Translated {
+        mesh_requires_link,
+        host,
+        threads: meta.threads,
+        used: meta.used,
+        tables,
+        stores: meta.stores,
+        stores_by_address: meta.stores_by_address,
+        writes: meta.writes,
+        picks: Default::default(),
+    })
+}
+
+/// Extracts container-derived metadata (`stores`, `stores_by_address`,
+/// `writes`, `threads`, `used`) for [`crate::shader_cache`].
+pub(crate) fn program_meta(container: &[u8]) -> Result<crate::shader_cache::ProgramMeta, String> {
+    use darner_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => darner_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
-    };
-    let host = if masked {
-        crate::shader_cache::host_shader_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
     };
     let (stores, stores_by_address) = store_kinds(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {
@@ -283,21 +302,12 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    crate::hwrt::note_program(container, &host.ray_queries);
-    let mesh_requires_link = host.stage == HwStage::Ms
-        && darner_shader::emit::mesh_link_enabled()
-        && darner_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
-    Ok(Translated {
-        mesh_requires_link,
-        host,
-        threads,
-        used,
-        tables,
+    Ok(crate::shader_cache::ProgramMeta {
         stores,
         stores_by_address,
         writes,
-        picks: Default::default(),
+        threads,
+        used,
     })
 }
 
@@ -443,7 +453,6 @@ pub(crate) fn builder_runs() -> bool {
 
 /// Whether the programs can store to buffer memory and through raw addresses
 /// (`crate::memory`). Empty programs are conservative for both answers.
-#[cfg(windows)]
 fn store_kinds(programs: &[darner_shader::NativeProgram]) -> (bool, bool) {
     if programs.is_empty() {
         return (true, true);
@@ -468,7 +477,6 @@ fn store_kinds(programs: &[darner_shader::NativeProgram]) -> (bool, bool) {
 ///
 /// `stores_by_address`: the program can store through raw addresses (flat
 /// or global store or atomic, or undecodable code).
-#[cfg(windows)]
 fn classify_stores(program: &darner_shader::NativeProgram) -> (bool, bool) {
     use darner_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -509,7 +517,6 @@ fn classify_stores(program: &darner_shader::NativeProgram) -> (bool, bool) {
 /// Whether a console program can store to a texture (an image store or
 /// atomic), or code that does not decode: with [`stores`], whether a later
 /// command may read what it wrote.
-#[cfg(windows)]
 fn writes(program: &darner_shader::NativeProgram) -> bool {
     use darner_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -1589,6 +1596,77 @@ mod tests {
             }
             other => panic!("not a compute program: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cached_program_meta_matches_cold_container_parse() {
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let cold = super::program_meta(&container).unwrap();
+        assert_eq!(cold.threads, Some([8, 4, 2]));
+        assert!(!cold.stores);
+        assert!(!cold.stores_by_address);
+        assert!(!cold.writes);
+
+        let host = darner_shader::emit::HostShader {
+            stage: darner_shader::HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            ray_queries: Default::default(),
+        };
+        let encoded = crate::shader_cache::test_encode(&host, &cold);
+        let decoded = crate::shader_cache::test_decode(&encoded).expect("valid VSH2 entry");
+        assert_eq!(decoded.meta, cold);
+        assert_eq!(decoded.host, host);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_warm_metadata_decode_vs_cold_parse() {
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let meta = super::program_meta(&container).unwrap();
+        let host = darner_shader::emit::HostShader {
+            stage: darner_shader::HwStage::Cs,
+            dxil: vec![0x5a; 4096],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            ray_queries: Default::default(),
+        };
+        let encoded = crate::shader_cache::test_encode(&host, &meta);
+
+        const ITERS: u32 = 10_000;
+        let t0 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(super::program_meta(std::hint::black_box(&container)).unwrap());
+        }
+        let cold_ns = t0.elapsed().as_nanos();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(crate::shader_cache::test_decode(std::hint::black_box(&encoded)).unwrap());
+        }
+        let warm_ns = t1.elapsed().as_nanos();
+
+        println!(
+            "cold program_meta: {:.1} ns/iter ({:.2} ms for {ITERS}); warm VSH2 decode: {:.1} ns/iter ({:.2} ms for {ITERS}); speedup: {:.2}x",
+            cold_ns as f64 / f64::from(ITERS),
+            cold_ns as f64 / 1e6,
+            warm_ns as f64 / f64::from(ITERS),
+            warm_ns as f64 / 1e6,
+            cold_ns as f64 / warm_ns.max(1) as f64,
+        );
     }
 
     /// `DeserializeComputePipelineStateX` makes a pipeline of that container;

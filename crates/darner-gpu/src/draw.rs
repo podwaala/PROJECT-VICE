@@ -6692,14 +6692,6 @@ impl State {
                 crate::copystat::add(crate::copystat::C::HashNs, hash_started.elapsed().as_nanos() as u64);
                 crate::copystat::add(crate::copystat::C::HashRecords, u64::from(n));
             }
-            // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = ReadyReader {
-                plan: std::ptr::from_ref(plan) as usize,
-                tested_depth: TESTED_DEPTH.get().0,
-                direct_len: plan.direct.len() as u32,
-                stores: STORES.get(),
-                depth: false,
-            };
             let heap_key = (std::ptr::from_ref(heap) as usize, key);
             if shared_tables()
                 && !self.fresh_tables.contains_key(&key)
@@ -6717,13 +6709,20 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TableHits, 1);
                 let first = known.first;
+                // Who reads of it, and as what, as far as [`readable`] goes by it.
+                let reader = ReadyReader {
+                    plan: std::ptr::from_ref(plan) as usize,
+                    tested_depth: TESTED_DEPTH.get().0,
+                    direct_len: plan.direct.len() as u32,
+                    stores: STORES.get(),
+                    depth: false,
+                    selected,
+                };
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
+                let once = fresh_table_ready_once(group.has_uav);
                 if once && let Some(depth) = known.find_ready(list.epoch(), &reader) {
-                    if depth {
-                        TESTED_DEPTH.set((reader.tested_depth, true));
-                    }
+                    apply_ready_depth(reader.tested_depth, depth);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::stage("tables.hit", &mut mark);
                     made.push((slot, first * 32));
@@ -6737,7 +6736,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for &k in selected.iter() {
+                for &k in reader.selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -8146,6 +8145,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 
 /// A few things, up to `N` of them without memory of the heap: what a draw's
 /// tables are gone through with, some six lists a stage.
+#[derive(Clone)]
 pub(crate) struct Few<T, const N: usize> {
     few: [T; N],
     len: usize,
@@ -8229,13 +8229,14 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 
 /// A reader whose entries of a [`FreshTable`] were brought up to date at the
 /// table's epoch, plus whether those entries read the tested depth target.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ReadyReader {
     plan: usize,
     tested_depth: usize,
     direct_len: u32,
     stores: bool,
     depth: bool,
+    selected: Few<u32, 16>,
 }
 
 impl ReadyReader {
@@ -8245,6 +8246,7 @@ impl ReadyReader {
             && self.direct_len == other.direct_len
             && self.stores == other.stores
             && self.tested_depth == other.tested_depth
+            && self.selected == other.selected
     }
 }
 
@@ -8283,6 +8285,21 @@ impl FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("DARNER_READY_ONCE")
+}
+
+/// Whether a `FreshTable` group can reuse an earlier `readable()` pass at the
+/// same epoch: SRV-only groups (including dynamically indexed selections) are
+/// eligible; UAV groups stay excluded.
+#[inline]
+fn fresh_table_ready_once(has_uav: bool) -> bool {
+    ready_once() && !has_uav
+}
+
+#[inline]
+fn apply_ready_depth(tested_depth: usize, depth: bool) {
+    if depth {
+        TESTED_DEPTH.set((tested_depth, true));
+    }
 }
 
 /// Whether a table made afresh with no constant views in it is used as it
@@ -10143,18 +10160,21 @@ mod record_hash_tests {
 
 #[cfg(test)]
 mod zero_alloc_tests {
-    use super::{Few, FreshTable, ReadyReader, host_signature};
+    use super::{
+        Few, FreshTable, ReadyReader, TESTED_DEPTH, apply_ready_depth, fresh_table_ready_once,
+        host_signature, ready_once,
+    };
 
     #[test]
     fn fresh_table_fits_single_cache_line_bucket() {
-        const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
+        const { assert!(std::mem::size_of::<ReadyReader>() <= 128); }
         const { assert!(std::mem::size_of::<FreshTable>() <= 48); }
         const { assert!(std::mem::size_of::<((u64, u32, u64), FreshTable)>() <= 64); }
     }
 
     #[test]
     fn ready_reader_layout_and_fresh_table_matching_and_clearing() {
-        const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
+        const { assert!(std::mem::size_of::<ReadyReader>() <= 128); }
 
         let mut table = FreshTable { first: 10, epoch: 0, ready: Vec::new() };
         assert_eq!(table.ready.capacity(), 0);
@@ -10164,6 +10184,7 @@ mod zero_alloc_tests {
             direct_len,
             stores,
             depth: false,
+            selected: Few::default(),
         };
 
         let r0 = r(0x1000, 4, false, 0);
@@ -10172,16 +10193,16 @@ mod zero_alloc_tests {
         let r3 = r(0x1000, 4, false, 0xdead);
 
         assert_eq!(table.find_ready(1, &r0), None);
-        table.note_ready(1, r0, false);
+        table.note_ready(1, r0.clone(), false);
         assert_eq!(table.find_ready(1, &r0), Some(false));
-        assert_eq!(table.find_ready(1, &ReadyReader { depth: true, ..r0 }), Some(false));
+        assert_eq!(table.find_ready(1, &ReadyReader { depth: true, ..r0.clone() }), Some(false));
         assert_eq!(table.find_ready(1, &r1), None);
         assert_eq!(table.find_ready(1, &r2), None);
         assert_eq!(table.find_ready(1, &r3), None);
 
         table.note_ready(1, r1, false);
-        table.note_ready(1, r2, true);
-        table.note_ready(1, r3, true);
+        table.note_ready(1, r2.clone(), true);
+        table.note_ready(1, r3.clone(), true);
         assert_eq!(table.ready.len(), 4);
         assert_eq!(table.find_ready(1, &r2), Some(true));
         assert_eq!(table.find_ready(1, &r3), Some(true));
@@ -10197,13 +10218,78 @@ mod zero_alloc_tests {
         // Advancing epoch clears previous readers while preserving Vec capacity.
         let cap = table.ready.capacity();
         assert_eq!(table.find_ready(2, &r0), None);
-        table.note_ready(2, r3, true);
+        table.note_ready(2, r3.clone(), true);
         assert_eq!(table.epoch, 2);
         assert_eq!(table.ready.len(), 1);
         assert_eq!(table.ready.capacity(), cap);
         assert_eq!(table.find_ready(2, &r3), Some(true));
         assert_eq!(table.find_ready(2, &r0), None);
         assert_eq!(table.find_ready(1, &r3), None);
+    }
+
+    #[test]
+    fn srv_indexed_fresh_table_ready_once_semantics() {
+        let sel = |items: &[u32]| {
+            let mut f = Few::default();
+            for &x in items {
+                f.push(x);
+            }
+            f
+        };
+        let reader_with = |items: &[u32], tested_depth: usize| ReadyReader {
+            plan: 0x3000,
+            tested_depth,
+            direct_len: 2,
+            stores: false,
+            depth: false,
+            selected: sel(items),
+        };
+
+        // UAV groups stay excluded; SRV groups (indexed or non-indexed) follow ready_once().
+        assert!(!fresh_table_ready_once(true));
+        assert_eq!(fresh_table_ready_once(false), ready_once());
+
+        let mut table = FreshTable { first: 0, epoch: 0, ready: Vec::new() };
+
+        // 1-2. Identical selected indices hit; different selected indices miss.
+        let r_a = reader_with(&[1, 4], 0x9000);
+        let r_b = reader_with(&[1, 5], 0x9000);
+        let r_prefix = reader_with(&[1], 0x9000);
+        let r_empty = reader_with(&[], 0x9000);
+        assert_eq!(table.find_ready(1, &r_a), None);
+        table.note_ready(1, r_a.clone(), true);
+        assert_eq!(table.find_ready(1, &reader_with(&[1, 4], 0x9000)), Some(true));
+        assert_eq!(table.find_ready(1, &r_b), None);
+        assert_eq!(table.find_ready(1, &r_prefix), None);
+        assert_eq!(table.find_ready(1, &r_empty), None);
+
+        // 3. Spilled (>16) selected indices compare exactly, including at index 16.
+        let many_a: Vec<u32> = (0..17).collect();
+        let mut many_b: Vec<u32> = (0..17).collect();
+        many_b[16] = 99;
+        let r_many_a = reader_with(&many_a, 0);
+        let r_many_b = reader_with(&many_b, 0);
+        assert!(!r_many_a.selected.many.is_empty());
+        assert_eq!(table.find_ready(1, &r_many_a), None);
+        table.note_ready(1, r_many_a, false);
+        assert_eq!(table.find_ready(1, &reader_with(&many_a, 0)), Some(false));
+        assert_eq!(table.find_ready(1, &r_many_b), None);
+
+        // 4. Epoch invalidation clears cached indexed and non-indexed SRV readers.
+        assert_eq!(table.find_ready(2, &reader_with(&[1, 4], 0x9000)), None);
+        table.note_ready(2, reader_with(&[], 0), false);
+        assert_eq!(table.find_ready(2, &reader_with(&[1, 4], 0x9000)), None);
+        assert_eq!(table.find_ready(2, &reader_with(&[], 0)), Some(false));
+
+        // 5. TESTED_DEPTH restoration on hit preserves prior true state and sets true when hit depth=true.
+        TESTED_DEPTH.set((0x9000, false));
+        apply_ready_depth(0x9000, false);
+        assert_eq!(TESTED_DEPTH.get(), (0x9000, false));
+        apply_ready_depth(0x9000, true);
+        assert_eq!(TESTED_DEPTH.get(), (0x9000, true));
+        apply_ready_depth(0x9000, false);
+        assert_eq!(TESTED_DEPTH.get(), (0x9000, true));
+        TESTED_DEPTH.set((0, false));
     }
 
     #[test]
@@ -10416,6 +10502,7 @@ mod zero_alloc_tests {
                 direct_len: 6,
                 stores: false,
                 depth: false,
+                selected: Few::default(),
             };
             if let Some(depth) = fast_table.find_ready(epoch, &reader) {
                 fast_acc = fast_acc.wrapping_add(u64::from(depth));

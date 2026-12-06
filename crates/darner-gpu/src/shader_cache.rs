@@ -15,12 +15,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use darner_pipeline::{Cache, CacheKey, Converter};
 use darner_shader::emit::{HostShader, StaticSampler, UserData};
 use darner_shader::resource::RootIndexedView;
-use darner_shader::{HwStage, RootType};
+use darner_shader::{HwStage, ResourceType, RootType, UsedResource};
 
 /// The form of an entry. This file is not part of the translator's
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
+
+/// Container-derived metadata cached alongside [`HostShader`] so warm cache
+/// hits skip re-parsing the container and inflating `XBCH` native programs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProgramMeta {
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) writes: bool,
+    pub(crate) threads: Option<[u32; 3]>,
+    pub(crate) used: Vec<UsedResource>,
+}
+
+/// A translated host shader paired with its container-derived metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedShader {
+    pub(crate) host: HostShader,
+    pub(crate) meta: ProgramMeta,
+}
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -370,7 +388,14 @@ fn worker_turn() -> Option<Turn<'static>> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant(container, None)
+    shader_variant(container, None).map(|c| c.host)
+}
+
+/// The translation of a console shader container paired with its derived
+/// program metadata, from the cache when there is one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_with_meta(container: &[u8], masked: bool) -> Result<CachedShader, String> {
+    shader_variant_as(container, None, masked)
 }
 
 pub(crate) enum MeshLink<'a> {
@@ -379,18 +404,10 @@ pub(crate) enum MeshLink<'a> {
 }
 
 pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
-    shader_variant(container, Some(link))
+    shader_variant(container, Some(link)).map(|c| c.host)
 }
 
-/// The translation of a pixel shader container for draws under the
-/// console's sample mask (`darner_shader::emit::with_pixel_mask`), cached
-/// apart from its plain one.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant_as(container, None, true)
-}
-
-fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
+fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<CachedShader, String> {
     shader_variant_as(container, link, false)
 }
 
@@ -467,7 +484,7 @@ fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<CachedShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
     let strips = emit::postfx_strips_for(container, postfx_asked());
@@ -477,13 +494,14 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
+        let meta = crate::pipeline::program_meta(c)?;
         let hash = blake3::hash(c).to_hex();
         let run = || match &link {
             None => emit::translate(c),
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
-        emit::with_program(&hash[..16], || {
+        let host = emit::with_program(&hash[..16], || {
             let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
@@ -498,10 +516,11 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             }
             out
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        Ok(CachedShader { host, meta })
     };
     let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
-    let shader = match CACHE.get() {
+    let cached_shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
         Some(cache) => match darner_shader::emit::program_loop_limit(container) {
@@ -521,17 +540,17 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
-    crate::pipeline::samplers::know(&shader.static_samplers);
-    Ok(shader)
+    crate::pipeline::samplers::know(&cached_shader.host.static_samplers);
+    Ok(cached_shader)
 }
 
 /// Encodes the translated container, retaining the shader for the caller.
 struct Translate<F> {
     translate: F,
-    produced: Mutex<Option<HostShader>>,
+    produced: Mutex<Option<CachedShader>>,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
@@ -541,7 +560,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
-        let encoded = encode(&shader);
+        let encoded = encode(&shader.host, &shader.meta);
         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
         Ok(encoded)
     }
@@ -551,42 +570,68 @@ fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    translate: impl Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync,
+) -> Result<CachedShader, String> {
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
     };
     let key = CacheKey::from_parts(&converter, &[build, container]);
     let path = cache.path_for(&key);
-    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
-        if !darner_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&darner_shader::emit::SLOT_SAMPLED) {
+    let try_load = |p: &std::path::Path| -> Option<CachedShader> {
+        let shader = std::fs::read(p).ok().and_then(|bytes| decode(&bytes))?;
+        if !darner_shader::emit::sampled_marks_on()
+            && shader.host.root_uavs.contains(&darner_shader::emit::SLOT_SAMPLED)
+        {
             tracing::debug!(
-                entry = %entry_name(&path),
+                entry = %entry_name(p),
                 "shader cache entry carries SLOT_SAMPLED while DARNER_SAMPLED_MARKS=0; translating again"
             );
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(p);
+            None
         } else {
+            Some(shader)
+        }
+    };
+    if let Some(shader) = try_load(&path) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        Cache::mark_used(&path);
+        tracing::debug!(entry = %entry_name(&path), "shader from the cache");
+        return Ok(shader);
+    }
+
+    enum Outcome {
+        Hit(Box<CachedShader>),
+        Published(anyhow::Result<()>),
+    }
+    let outcome = cache.with_flight(&key, |p| {
+        if let Some(shader) = try_load(p) {
+            return Outcome::Hit(Box::new(shader));
+        }
+        Outcome::Published(cache.convert_and_store(&key, &converter, container))
+    });
+    match outcome {
+        Outcome::Hit(shader) => {
             HITS.fetch_add(1, Ordering::Relaxed);
             Cache::mark_used(&path);
             tracing::debug!(entry = %entry_name(&path), "shader from the cache");
-            return Ok(shader);
+            Ok(*shader)
         }
-    }
-
-    let published = cache.convert_and_store(&key, &converter, container);
-    if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-        MISSES.fetch_add(1, Ordering::Relaxed);
-        match published {
-            Ok(()) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
-            Err(error) => {
-                UNSTORED.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed");
+        Outcome::Published(published) => {
+            if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                match published {
+                    Ok(()) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
+                    Err(error) => {
+                        UNSTORED.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed");
+                    }
+                }
+                return Ok(shader);
             }
+            Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
         }
-        return Ok(shader);
     }
-    Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
 }
 
 /// An entry's name without the folders above it (they are the user's).
@@ -595,7 +640,7 @@ fn entry_name(path: &std::path::Path) -> String {
     format!("<path>/{}/{}", parent.to_string_lossy(), path.file_name().unwrap_or_default().to_string_lossy())
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -631,8 +676,29 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
-fn encoded_len(s: &HostShader) -> usize {
+fn resource_code(k: ResourceType) -> u32 {
+    match k {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(x) => 4 + u32::from(x),
+    }
+}
+
+fn resource_type(code: u32) -> Option<ResourceType> {
+    match code {
+        0 => Some(ResourceType::Srv),
+        1 => Some(ResourceType::Sampler),
+        2 => Some(ResourceType::Cbv),
+        3 => Some(ResourceType::Uav),
+        4..=259 => Some(ResourceType::Other((code - 4) as u8)),
+        _ => None,
+    }
+}
+
+/// Exact VSH2 serialized size: ten fixed words, byte payloads, records, and [`ProgramMeta`].
+fn encoded_len(s: &HostShader, m: &ProgramMeta) -> usize {
     40 + s.dxil.len()
         + 16 * s.user_data.len()
         + 16 * s.samplers.len()
@@ -641,6 +707,8 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
+        + 20
+        + 24 * m.used.len()
         + ray_queries_len(&s.ray_queries)
 }
 
@@ -654,10 +722,10 @@ fn ray_queries_len(q: &darner_shader::emit::RayQueries) -> usize {
 }
 
 /// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+fn encode(s: &HostShader, m: &ProgramMeta) -> Vec<u8> {
     // Allocate once; avoid growing and copying a potentially large DXIL
     // payload when its metadata is appended.
-    let mut out = Vec::with_capacity(encoded_len(s));
+    let mut out = Vec::with_capacity(encoded_len(s, m));
     out.extend_from_slice(MAGIC);
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -711,6 +779,26 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    let flags = u32::from(m.stores)
+        | (u32::from(m.stores_by_address) << 1)
+        | (u32::from(m.writes) << 2)
+        | (u32::from(m.threads.is_some()) << 3);
+    word(&mut out, flags);
+    for n in m.threads.unwrap_or([0, 0, 0]) {
+        word(&mut out, n);
+    }
+    word(&mut out, m.used.len() as u32);
+    for u in &m.used {
+        word(&mut out, resource_code(u.kind));
+        word(&mut out, root_code(u.root));
+        word(&mut out, u.table_offset_dwords);
+        word(&mut out, u.lower_bound);
+        word(&mut out, u.stride);
+        let packed = u32::from(u.dwords)
+            | (u32::from(u.user_data) << 8)
+            | (u32::from(u.slot) << 16);
+        word(&mut out, packed);
+    }
     let q = &s.ray_queries;
     if ray_queries_len(q) > 0 {
         word(&mut out, q.tlas_srvs.len() as u32);
@@ -728,7 +816,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+fn decode(bytes: &[u8]) -> Option<CachedShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -799,6 +887,42 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let flags = r.word()?;
+    if (flags & !0b1111) != 0 {
+        return None;
+    }
+    let raw_threads = [r.word()?, r.word()?, r.word()?];
+    let threads = (flags & 0b1000 != 0).then_some(raw_threads);
+    let n = r.count(24)?;
+    let mut used = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let kind = resource_type(r.word()?)?;
+        let root = root_type(r.word()?);
+        let table_offset_dwords = r.word()?;
+        let lower_bound = r.word()?;
+        let stride = r.word()?;
+        let packed = r.word()?;
+        if (packed >> 24) != 0 {
+            return None;
+        }
+        used.push(UsedResource {
+            kind,
+            root,
+            table_offset_dwords,
+            lower_bound,
+            stride,
+            dwords: packed as u8,
+            user_data: (packed >> 8) as u8,
+            slot: (packed >> 16) as u8,
+        });
+    }
+    let meta = ProgramMeta {
+        stores: flags & 0b0001 != 0,
+        stores_by_address: flags & 0b0010 != 0,
+        writes: flags & 0b0100 != 0,
+        threads,
+        used,
+    };
     let mut ray_queries = darner_shader::emit::RayQueries::default();
     if !r.0.is_empty() {
         let n = r.count(12)?;
@@ -817,18 +941,31 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             ray_queries.why = Some(String::from_utf8(why).ok()?);
         }
     }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        ray_queries,
+    r.0.is_empty().then_some(CachedShader {
+        host: HostShader {
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            ray_queries,
+        },
+        meta,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn test_encode(s: &HostShader, m: &ProgramMeta) -> Vec<u8> {
+    encode(s, m)
+}
+
+#[cfg(test)]
+pub(crate) fn test_decode(bytes: &[u8]) -> Option<CachedShader> {
+    decode(bytes)
 }
 
 #[cfg(test)]
@@ -866,10 +1003,37 @@ mod tests {
         }
     }
 
+    fn meta() -> ProgramMeta {
+        ProgramMeta {
+            stores: true,
+            stores_by_address: false,
+            writes: true,
+            threads: Some([8, 4, 1]),
+            used: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 4,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: 1,
+                slot: 2,
+            }],
+        }
+    }
+
+    fn entry() -> CachedShader {
+        CachedShader {
+            host: shader(),
+            meta: meta(),
+        }
+    }
+
     #[test]
     fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
         let plain = shader();
-        assert_eq!(encode(&plain).len(), encoded_len(&plain));
+        let m = meta();
+        assert_eq!(encode(&plain, &m).len(), encoded_len(&plain, &m));
         let mut lifted = shader();
         lifted.ray_queries = darner_shader::emit::RayQueries {
             tlas_srvs: vec![(darner_shader::emit::SLOT_TLAS_BASE, 1, 16)],
@@ -877,11 +1041,15 @@ mod tests {
             lifted: [2, 0],
             why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
         };
-        let bytes = encode(&lifted);
-        assert_eq!(bytes.len(), encoded_len(&lifted));
+        let bytes = encode(&lifted, &m);
+        assert_eq!(bytes.len(), encoded_len(&lifted, &m));
         let back = decode(&bytes).expect("decoded");
-        assert_eq!(back.ray_queries, lifted.ray_queries);
-        assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
+        assert_eq!(back.host.ray_queries, lifted.ray_queries);
+        assert_eq!(back.meta, m);
+        assert_eq!(
+            decode(&encode(&plain, &m)).expect("decoded").host.ray_queries,
+            Default::default()
+        );
         assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
     }
 
@@ -897,11 +1065,11 @@ mod tests {
             let build = blake3::hash(&input);
             let result = cached(&cache, build.as_bytes(), b"synthetic", |_| {
                 runs.fetch_add(1, Ordering::Relaxed);
-                let mut value = shader();
-                value.dxil.push(match setting { None => 0, Some("") => 1, _ => 2 });
+                let mut value = entry();
+                value.host.dxil.push(match setting { None => 0, Some("") => 1, _ => 2 });
                 Ok(value)
             }).unwrap();
-            outputs.push(*result.dxil.last().unwrap());
+            outputs.push(*result.host.dxil.last().unwrap());
         }
         assert_eq!(outputs, [1, 0, 2, 0, 1]);
         assert_eq!(runs.load(Ordering::Relaxed), 3);
@@ -963,16 +1131,16 @@ mod tests {
         let cache = Cache::open(dir.path()).unwrap();
         let build = [7u8; 32];
         let container = [0x5a; 2048];
-        let translate = |_: &[u8]| -> Result<HostShader, String> {
+        let translate = |_: &[u8]| -> Result<CachedShader, String> {
             panic!("an existing entry should not be translated");
         };
         let converter = Translate { translate, produced: Mutex::new(None) };
         let legacy_input = [&build[..], &container[..]].concat();
         let path = cache.path_for(&CacheKey::new(&converter, &legacy_input));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, encode(&shader())).unwrap();
+        std::fs::write(path, encode(&shader(), &meta())).unwrap();
 
-        assert_eq!(cached(&cache, &build, &container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, &container, translate), Ok(entry()));
     }
 
     #[test]
@@ -985,27 +1153,27 @@ mod tests {
         let translate = |input: &[u8]| {
             assert_eq!(input, container);
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
+            Ok(entry())
         };
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate), Ok(entry()));
+        assert_eq!(cached(&cache, &build, container, translate), Ok(entry()));
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
-        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(entry()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
-            std::fs::write(e, b"VSH1 broken").unwrap();
+            std::fs::write(e, b"VSH2 broken").unwrap();
         }
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate), Ok(entry()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate), Ok(entry()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.
-        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
+        let fail = |_: &[u8]| Err::<CachedShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
     }
 
@@ -1038,7 +1206,7 @@ mod tests {
         let cache = Cache::open(dir.path()).unwrap();
         let build = [7; 32];
         let container = b"synthetic shader";
-        assert_eq!(cached(&cache, &build, container, |_| Ok(shader())), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, |_| Ok(entry())), Ok(entry()));
         // Entries are in folders below the root; the root also holds the
         // cache's own marker (`TOUCHED_SINCE`, for pruning).
         let entries = || walk(dir.path()).into_iter().filter(|p| p.parent() != Some(dir.path())).collect::<Vec<_>>();
@@ -1048,8 +1216,8 @@ mod tests {
         let runs = AtomicU64::new(0);
         assert_eq!(cached(&cache, &build, container, |_| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
-        }), Ok(shader()));
+            Ok(entry())
+        }), Ok(entry()));
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert!(path.is_dir());
         assert!(entries().is_empty());
@@ -1069,38 +1237,41 @@ mod tests {
 
     #[test]
     fn encoded_size_matches_large_and_empty_records() {
-        let mut large = shader();
-        large.dxil = vec![0x5a; 1 << 20];
-        large.user_data = (0..513).map(|_| shader().user_data.remove(0)).collect();
-        large.samplers = vec![[1, 2, 3, 4]; 257];
-        large.root_indexed_views = (0..513).map(|_| shader().root_indexed_views.remove(0)).collect();
-        let encoded = encode(&large);
-        assert_eq!(encoded.len(), encoded_len(&large));
+        let mut large = entry();
+        large.host.dxil = vec![0x5a; 1 << 20];
+        large.host.user_data = (0..513).map(|_| shader().user_data.remove(0)).collect();
+        large.host.samplers = vec![[1, 2, 3, 4]; 257];
+        large.host.root_indexed_views = (0..513).map(|_| shader().root_indexed_views.remove(0)).collect();
+        large.meta.used = (0..300).map(|_| meta().used.remove(0)).collect();
+        let encoded = encode(&large.host, &large.meta);
+        assert_eq!(encoded.len(), encoded_len(&large.host, &large.meta));
         assert_eq!(decode(&encoded), Some(large));
 
-        let mut empty = shader();
-        empty.dxil.clear();
-        empty.user_data.clear();
-        empty.samplers.clear();
-        empty.static_samplers.clear();
-        empty.root_cbvs.clear();
-        empty.root_srvs.clear();
-        empty.root_uavs.clear();
-        empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
-        assert_eq!(decode(&encode(&empty)), Some(empty));
+        let mut empty = entry();
+        empty.host.dxil.clear();
+        empty.host.user_data.clear();
+        empty.host.samplers.clear();
+        empty.host.static_samplers.clear();
+        empty.host.root_cbvs.clear();
+        empty.host.root_srvs.clear();
+        empty.host.root_uavs.clear();
+        empty.host.root_indexed_views.clear();
+        empty.meta = ProgramMeta::default();
+        assert_eq!(encoded_len(&empty.host, &empty.meta), 60);
+        assert_eq!(decode(&encode(&empty.host, &empty.meta)), Some(empty));
     }
 
     #[test]
     fn impossible_record_counts_and_all_truncated_prefixes_are_rejected() {
-        let s = shader();
-        let bytes = encode(&s);
-        let user = 12 + s.dxil.len();
-        let samplers = user + 4 + 16 * s.user_data.len();
-        let static_samplers = samplers + 4 + 16 * s.samplers.len();
-        let indexed = static_samplers + 4 + 40 * s.static_samplers.len()
-            + 12 + s.root_cbvs.len() + s.root_srvs.len() + s.root_uavs.len();
-        for offset in [user, samplers, static_samplers, indexed] {
+        let s = entry();
+        let bytes = encode(&s.host, &s.meta);
+        let user = 12 + s.host.dxil.len();
+        let samplers = user + 4 + 16 * s.host.user_data.len();
+        let static_samplers = samplers + 4 + 16 * s.host.samplers.len();
+        let indexed = static_samplers + 4 + 40 * s.host.static_samplers.len()
+            + 12 + s.host.root_cbvs.len() + s.host.root_srvs.len() + s.host.root_uavs.len();
+        let used = indexed + 4 + 20 * s.host.root_indexed_views.len() + 16;
+        for offset in [user, samplers, static_samplers, indexed, used] {
             let mut corrupt = bytes.clone();
             corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert_eq!(decode(&corrupt), None, "count at {offset}");
@@ -1113,11 +1284,73 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&shader());
-        assert_eq!(decode(&bytes), Some(shader()));
+        let bytes = encode(&shader(), &meta());
+        assert_eq!(decode(&bytes), Some(entry()));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
+        assert_eq!(decode(b"VSH1"), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn program_meta_round_trips_and_rejects_corrupt_fields() {
+        let mut s = entry();
+        s.meta = ProgramMeta {
+            stores: true,
+            stores_by_address: true,
+            writes: false,
+            threads: Some([16, 8, 2]),
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 1,
+                    stride: 2,
+                    dwords: 4,
+                    user_data: 3,
+                    slot: 5,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 12,
+                    lower_bound: 7,
+                    stride: 1,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 4,
+                },
+                UsedResource {
+                    kind: ResourceType::Other(99),
+                    root: RootType::Other(7),
+                    table_offset_dwords: 20,
+                    lower_bound: 3,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+        };
+        let bytes = encode(&s.host, &s.meta);
+        assert_eq!(bytes.len(), encoded_len(&s.host, &s.meta));
+        assert_eq!(decode(&bytes), Some(s.clone()));
+
+        // Reject unknown flag bits, invalid ResourceType codes, and non-zero high byte in packed u8s.
+        let meta_offset = bytes.len() - (20 + 24 * s.meta.used.len());
+        let mut bad_flags = bytes.clone();
+        bad_flags[meta_offset..meta_offset + 4].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(decode(&bad_flags), None);
+
+        let first_used = meta_offset + 20;
+        let mut bad_kind = bytes.clone();
+        bad_kind[first_used..first_used + 4].copy_from_slice(&260u32.to_le_bytes());
+        assert_eq!(decode(&bad_kind), None);
+
+        let mut bad_packed = bytes.clone();
+        bad_packed[first_used + 20 + 3] = 1;
+        assert_eq!(decode(&bad_packed), None);
     }
 
     /// Toggling `DARNER_BVH_NO_HIT` or `DARNER_BVH_BUILDER` separates the
@@ -1333,5 +1566,103 @@ cache-key-of-child={}", blake3::Hash::from_bytes(build()));
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    #[test]
+    fn concurrent_misses_on_same_key_translate_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [11u8; 32];
+        let container = b"shared shader container";
+        let runs = AtomicU64::new(0);
+        const WORKERS: usize = 16;
+        let start = std::sync::Barrier::new(WORKERS);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        cached(&cache, &build, container, |_| {
+                            runs.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            Ok(entry())
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                assert_eq!(h.join().unwrap(), entry());
+            }
+        });
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_shader_cache_hit_miss_and_concurrent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [9u8; 32];
+        let container = vec![0x5a; 4096];
+
+        // 1. Cold miss (single-threaded, 50 distinct containers).
+        let miss_runs = AtomicU64::new(0);
+        let t_miss = std::time::Instant::now();
+        for i in 0..50u32 {
+            let mut c = container.clone();
+            c[0..4].copy_from_slice(&i.to_le_bytes());
+            cached(&cache, &build, &c, |_| {
+                miss_runs.fetch_add(1, Ordering::Relaxed);
+                Ok(entry())
+            })
+            .unwrap();
+        }
+        let miss_ms = t_miss.elapsed().as_secs_f64() * 1e3;
+
+        // 2. Warm hit (single-threaded, 200 hits).
+        let hit_runs = AtomicU64::new(0);
+        let t_hit = std::time::Instant::now();
+        for i in 0..200u32 {
+            let mut c = container.clone();
+            c[0..4].copy_from_slice(&(i % 50).to_le_bytes());
+            cached(&cache, &build, &c, |_| {
+                hit_runs.fetch_add(1, Ordering::Relaxed);
+                Ok(entry())
+            })
+            .unwrap();
+        }
+        let hit_ms = t_hit.elapsed().as_secs_f64() * 1e3;
+
+        // 3. Concurrent identical-key misses (16 threads, 10ms simulated translate).
+        const WORKERS: usize = 16;
+        let conc_runs = AtomicU64::new(0);
+        let conc_container = vec![0x77; 4096];
+        let start = std::sync::Barrier::new(WORKERS);
+        let t_conc = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..WORKERS {
+                s.spawn(|| {
+                    start.wait();
+                    cached(&cache, &build, &conc_container, |_| {
+                        conc_runs.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        Ok(entry())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let conc_ms = t_conc.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "miss(50): {:.2} ms (runs={}); hit(200): {:.2} ms (runs={}); concurrent_same_key({WORKERS}): {:.2} ms (duplicate_translates={})",
+            miss_ms,
+            miss_runs.load(Ordering::Relaxed),
+            hit_ms,
+            hit_runs.load(Ordering::Relaxed),
+            conc_ms,
+            conc_runs.load(Ordering::Relaxed),
+        );
     }
 }

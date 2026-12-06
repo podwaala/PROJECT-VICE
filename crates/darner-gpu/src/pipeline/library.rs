@@ -47,10 +47,10 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `DARNER_LIBRARY_HANDLE=0`: closed, as before.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
@@ -1069,6 +1069,119 @@ pub(crate) fn naming_only() -> bool {
     NAME_ONLY.with(|n| n.borrow().is_some())
 }
 
+/// A D3D12 pipeline state shared with concurrent callers waiting on the same
+/// in-flight pipeline name.
+#[derive(Clone)]
+struct SharedPso(ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded; cloning increments the COM refcount.
+unsafe impl Send for SharedPso {}
+// SAFETY: D3D12 objects are free-threaded; concurrent waiters only clone it.
+unsafe impl Sync for SharedPso {}
+
+struct FlightSlot<T> {
+    done: Mutex<Option<Option<T>>>,
+    ready: Condvar,
+}
+
+type FlightMap<T> = Mutex<Option<HashMap<String, Arc<FlightSlot<T>>>>>;
+
+static IN_FLIGHT: FlightMap<SharedPso> = Mutex::new(None);
+
+enum Created<T> {
+    Fresh(T),
+    Shared(T),
+}
+
+struct LeaderGuard<'a, T> {
+    map: &'a FlightMap<T>,
+    name: String,
+    slot: Arc<FlightSlot<T>>,
+    completed: bool,
+}
+
+impl<T> Drop for LeaderGuard<'_, T> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = guard.as_mut()
+                    && m.get(&self.name).is_some_and(|s| Arc::ptr_eq(s, &self.slot))
+                {
+                    m.remove(&self.name);
+                }
+            }
+            *self.slot.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+            self.slot.ready.notify_all();
+        }
+    }
+}
+
+/// Deduplicates concurrent `create` calls for the same `name` without holding
+/// any lock across `create` or `publish` and without serializing distinct names.
+/// The per-name slot stays registered until `publish` completes so late callers
+/// neither duplicate `create` nor observe completion before publication.
+fn dedup_create<T: Clone, E>(
+    map: &FlightMap<T>,
+    name: &str,
+    create: impl FnOnce() -> Result<T, E>,
+    publish: impl FnOnce(&T),
+) -> Result<Created<T>, E> {
+    let slot = loop {
+        let found = {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            let m = guard.get_or_insert_with(HashMap::new);
+            if let Some(existing) = m.get(name) {
+                Err(Arc::clone(existing))
+            } else {
+                let slot = Arc::new(FlightSlot {
+                    done: Mutex::new(None),
+                    ready: Condvar::new(),
+                });
+                m.insert(name.to_owned(), Arc::clone(&slot));
+                Ok(slot)
+            }
+        };
+
+        match found {
+            Ok(slot) => break slot,
+            Err(existing) => {
+                let mut done = existing.done.lock().unwrap_or_else(|e| e.into_inner());
+                while done.is_none() {
+                    done = existing.ready.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(val) = done.as_ref().and_then(|v| v.as_ref()) {
+                    return Ok(Created::Shared(val.clone()));
+                }
+                // Leader failed or panicked: loop to elect a single retry leader.
+            }
+        }
+    };
+
+    let mut leader = LeaderGuard {
+        map,
+        name: name.to_owned(),
+        slot: Arc::clone(&slot),
+        completed: false,
+    };
+    let result = create();
+    if let Ok(ref val) = result {
+        publish(val);
+    }
+    {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = guard.as_mut()
+            && m.get(name).is_some_and(|s| Arc::ptr_eq(s, &slot))
+        {
+            m.remove(name);
+        }
+    }
+    *slot.done.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(result.as_ref().ok().cloned());
+    slot.ready.notify_all();
+    leader.completed = true;
+    result.map(Created::Fresh)
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -1086,8 +1199,7 @@ pub(crate) fn pipeline(
     if named {
         return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "named only"));
     }
-    let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+    let make_pso = |create: Box<dyn FnOnce() -> windows::core::Result<ID3D12PipelineState> + '_>| {
         // The driver's compiler takes gigabytes for a big program, and where
         // it finds no memory it ends the process: not started while the PC is
         // short (`crate::compilemem`); the maker is told, and makes the
@@ -1095,11 +1207,23 @@ pub(crate) fn pipeline(
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
         };
-        MADE.fetch_add(1, Ordering::Relaxed);
         // Named for a crash report too: a driver's compiler that faults here (AMD's amdxc64,
         // the same offsets on several PCs) was otherwise named by its offset alone.
         let _call = call("make", name);
-        return create();
+        create().map(SharedPso)
+    };
+    let wide = HSTRING::from(name);
+    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        return match dedup_create(
+            &IN_FLIGHT,
+            name,
+            || make_pso(Box::new(create)),
+            |_| {
+                MADE.fetch_add(1, Ordering::Relaxed);
+            },
+        )? {
+            Created::Fresh(SharedPso(pso)) | Created::Shared(SharedPso(pso)) => Ok(pso),
+        };
     };
     let began = std::time::Instant::now();
     let (loaded, named, held, during_save) = if never_load() {
@@ -1155,40 +1279,41 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
-        };
-        let _call = call("make", name);
-        create()?
-    };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
-        // stored yet, not a fault (it read as one in #297's removal report).
-        let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
-            "not in the library yet".to_owned()
-        } else {
-            format!("the library did not load it: {refused}")
-        };
-        format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
-    });
-    note_live(&wide, &pso);
-    let _all = one_call();
-    match library.saving.try_read() {
-        Ok(_stores) => store(library, &wide, &pso),
-        // A save is writing the library out: stored after it ([`store_later`]).
-        Err(std::sync::TryLockError::WouldBlock) if store_later() => {
-            LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
-        }
-        Err(_) => {
-            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-            store(library, &wide, &pso);
-        }
-    }
+    // Compiled outside any lock: compiles take up to seconds, and identical
+    // in-flight names share one compilation and publication.
+    let (Created::Fresh(SharedPso(pso)) | Created::Shared(SharedPso(pso))) = dedup_create(
+        &IN_FLIGHT,
+        name,
+        || make_pso(Box::new(create)),
+        |SharedPso(pso)| {
+            MADE.fetch_add(1, Ordering::Relaxed);
+            MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            crate::host::trail(|| {
+                let label = LABEL.with(|l| l.borrow().clone());
+                // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
+                // stored yet, not a fault (it read as one in #297's removal report).
+                let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
+                    "not in the library yet".to_owned()
+                } else {
+                    format!("the library did not load it: {refused}")
+                };
+                format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
+            });
+            note_live(&wide, pso);
+            let _all = one_call();
+            match library.saving.try_read() {
+                Ok(_stores) => store(library, &wide, pso),
+                // A save is writing the library out: stored after it ([`store_later`]).
+                Err(std::sync::TryLockError::WouldBlock) if store_later() => {
+                    LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide.clone(), Later(pso.clone())));
+                }
+                Err(_) => {
+                    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+                    store(library, &wide, pso);
+                }
+            }
+        },
+    )?;
     Ok(pso)
 }
 
@@ -2778,5 +2903,413 @@ mod tests {
         assert!(note_used("a-used-key-is-new-once"));
         assert!(!note_used("a-used-key-is-new-once"));
         assert!(wanted_early("a-used-key-is-new-once"));
+    }
+
+    #[test]
+    fn dedup_create_shares_one_compile_for_identical_names() {
+        let map: FlightMap<u64> = Mutex::new(None);
+        let compiles = AtomicU64::new(0);
+        const WORKERS: usize = 16;
+        let start = std::sync::Barrier::new(WORKERS);
+        let (fresh, shared) = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        dedup_create(
+                            &map,
+                            "pso-same",
+                            || -> Result<u64, ()> {
+                                compiles.fetch_add(1, Ordering::Relaxed);
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                Ok(42)
+                            },
+                            |_| {},
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            let mut fresh = 0usize;
+            let mut shared = 0usize;
+            for h in handles {
+                match h.join().unwrap() {
+                    Created::Fresh(v) => {
+                        assert_eq!(v, 42);
+                        fresh += 1;
+                    }
+                    Created::Shared(v) => {
+                        assert_eq!(v, 42);
+                        shared += 1;
+                    }
+                }
+            }
+            (fresh, shared)
+        });
+        assert_eq!(compiles.load(Ordering::Relaxed), 1);
+        assert_eq!(fresh, 1);
+        assert_eq!(shared, WORKERS - 1);
+        assert!(map.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dedup_create_does_not_serialize_unrelated_names() {
+        let map: FlightMap<usize> = Mutex::new(None);
+        const WORKERS: usize = 8;
+        let arrived = std::sync::Barrier::new(WORKERS);
+        let (map_ref, arrived_ref) = (&map, &arrived);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|i| {
+                    s.spawn(move || {
+                        let name = format!("pso-distinct-{i}");
+                        dedup_create(
+                            map_ref,
+                            &name,
+                            || -> Result<usize, ()> {
+                                // Deadlocks if distinct names are serialized across callers.
+                                arrived_ref.wait();
+                                Ok(i)
+                            },
+                            |_| {},
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            for (i, h) in handles.into_iter().enumerate() {
+                assert!(matches!(h.join().unwrap(), Created::Fresh(v) if v == i));
+            }
+        });
+        assert!(map.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dedup_create_releases_waiters_on_error_and_panic() {
+        let map: FlightMap<u64> = Mutex::new(None);
+        let leader_ready = std::sync::Barrier::new(2);
+        let tries = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                let _ = dedup_create(
+                    &map,
+                    "pso-fail",
+                    || -> Result<u64, &'static str> {
+                        tries.fetch_add(1, Ordering::Relaxed);
+                        leader_ready.wait();
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        Err("transient")
+                    },
+                    |_| {},
+                );
+            });
+            let waiter = s.spawn(|| {
+                leader_ready.wait();
+                dedup_create(
+                    &map,
+                    "pso-fail",
+                    || -> Result<u64, &'static str> {
+                        tries.fetch_add(1, Ordering::Relaxed);
+                        Ok(99)
+                    },
+                    |_| {},
+                )
+                .unwrap()
+            });
+            leader.join().unwrap();
+            assert!(matches!(waiter.join().unwrap(), Created::Fresh(99)));
+        });
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
+        assert!(map.lock().unwrap().as_ref().unwrap().is_empty());
+
+        let panic_ready = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = dedup_create(
+                        &map,
+                        "pso-panic",
+                        || -> Result<u64, ()> {
+                            panic_ready.wait();
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            panic!("simulated driver panic");
+                        },
+                        |_| {},
+                    );
+                }));
+            });
+            let waiter = s.spawn(|| {
+                panic_ready.wait();
+                dedup_create(&map, "pso-panic", || -> Result<u64, ()> { Ok(7) }, |_| {}).unwrap()
+            });
+            leader.join().unwrap();
+            assert!(matches!(waiter.join().unwrap(), Created::Fresh(7)));
+        });
+        assert!(map.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dedup_create_keeps_slot_registered_through_publish() {
+        let map: FlightMap<u64> = Mutex::new(None);
+        let compiles = AtomicU64::new(0);
+        let published = AtomicBool::new(false);
+        let between_create_and_publish = std::sync::Barrier::new(2);
+        let late_caller_started = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                dedup_create(
+                    &map,
+                    "pso-publish-window",
+                    || -> Result<u64, ()> {
+                        compiles.fetch_add(1, Ordering::Relaxed);
+                        Ok(55)
+                    },
+                    |_| {
+                        // Pause between create() and publish() completion.
+                        between_create_and_publish.wait();
+                        late_caller_started.wait();
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        published.store(true, Ordering::Release);
+                    },
+                )
+                .unwrap()
+            });
+            let late_caller = s.spawn(|| {
+                between_create_and_publish.wait();
+                // Slot must still be registered while leader is paused before publish finishes.
+                assert!(
+                    map.lock().unwrap().as_ref().unwrap().contains_key("pso-publish-window"),
+                    "slot must remain registered until publish completes"
+                );
+                late_caller_started.wait();
+                let res = dedup_create(
+                    &map,
+                    "pso-publish-window",
+                    || -> Result<u64, ()> {
+                        compiles.fetch_add(1, Ordering::Relaxed);
+                        Ok(55)
+                    },
+                    |_| {},
+                )
+                .unwrap();
+                assert!(
+                    published.load(Ordering::Acquire),
+                    "waiter observed completion before leader finished publish"
+                );
+                res
+            });
+            assert!(matches!(leader.join().unwrap(), Created::Fresh(55)));
+            assert!(matches!(late_caller.join().unwrap(), Created::Shared(55)));
+        });
+        assert_eq!(compiles.load(Ordering::Relaxed), 1);
+        assert!(map.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dedup_create_single_retry_leader_after_failure() {
+        const WAITERS: usize = 7;
+        let map: FlightMap<u64> = Mutex::new(None);
+        let compiles = AtomicU64::new(0);
+        let leader_registered = std::sync::Barrier::new(1 + WAITERS);
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                dedup_create(
+                    &map,
+                    "pso-retry-fail",
+                    || -> Result<u64, &'static str> {
+                        compiles.fetch_add(1, Ordering::Relaxed);
+                        leader_registered.wait();
+                        let slot_arc = map.lock().unwrap().as_ref().unwrap().get("pso-retry-fail").unwrap().clone();
+                        // map(1) + slot(1) + LeaderGuard(1) + slot_arc(1) + WAITERS
+                        while Arc::strong_count(&slot_arc) < 4 + WAITERS {
+                            std::thread::yield_now();
+                        }
+                        Err("transient")
+                    },
+                    |_| {},
+                )
+            });
+            let waiters: Vec<_> = (0..WAITERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        leader_registered.wait();
+                        dedup_create(
+                            &map,
+                            "pso-retry-fail",
+                            || -> Result<u64, &'static str> {
+                                compiles.fetch_add(1, Ordering::Relaxed);
+                                let slot_arc = map.lock().unwrap().as_ref().unwrap().get("pso-retry-fail").unwrap().clone();
+                                while Arc::strong_count(&slot_arc) < 4 + (WAITERS - 1) {
+                                    std::thread::yield_now();
+                                }
+                                Ok(77)
+                            },
+                            |_| {},
+                        )
+                    })
+                })
+                .collect();
+            assert!(matches!(leader.join().unwrap(), Err("transient")));
+            let mut fresh = 0usize;
+            let mut shared = 0usize;
+            for w in waiters {
+                match w.join().unwrap().unwrap() {
+                    Created::Fresh(v) => {
+                        assert_eq!(v, 77);
+                        fresh += 1;
+                    }
+                    Created::Shared(v) => {
+                        assert_eq!(v, 77);
+                        shared += 1;
+                    }
+                }
+            }
+            assert_eq!(fresh, 1, "exactly one waiter must become retry leader");
+            assert_eq!(shared, WAITERS - 1, "other waiters must share retry leader's PSO");
+        });
+        assert_eq!(compiles.load(Ordering::Relaxed), 2);
+        assert!(map.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dedup_create_single_retry_leader_after_panic() {
+        const WAITERS: usize = 7;
+        let map: FlightMap<u64> = Mutex::new(None);
+        let compiles = AtomicU64::new(0);
+        let leader_registered = std::sync::Barrier::new(1 + WAITERS);
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = dedup_create(
+                        &map,
+                        "pso-retry-panic",
+                        || -> Result<u64, ()> {
+                            compiles.fetch_add(1, Ordering::Relaxed);
+                            leader_registered.wait();
+                            let slot_arc = map.lock().unwrap().as_ref().unwrap().get("pso-retry-panic").unwrap().clone();
+                            while Arc::strong_count(&slot_arc) < 4 + WAITERS {
+                                std::thread::yield_now();
+                            }
+                            panic!("simulated panic");
+                        },
+                        |_| {},
+                    );
+                }))
+            });
+            let waiters: Vec<_> = (0..WAITERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        leader_registered.wait();
+                        dedup_create(
+                            &map,
+                            "pso-retry-panic",
+                            || -> Result<u64, ()> {
+                                compiles.fetch_add(1, Ordering::Relaxed);
+                                let slot_arc = map.lock().unwrap().as_ref().unwrap().get("pso-retry-panic").unwrap().clone();
+                                while Arc::strong_count(&slot_arc) < 4 + (WAITERS - 1) {
+                                    std::thread::yield_now();
+                                }
+                                Ok(88)
+                            },
+                            |_| {},
+                        )
+                    })
+                })
+                .collect();
+            assert!(leader.join().unwrap().is_err());
+            let mut fresh = 0usize;
+            let mut shared = 0usize;
+            for w in waiters {
+                match w.join().unwrap().unwrap() {
+                    Created::Fresh(v) => {
+                        assert_eq!(v, 88);
+                        fresh += 1;
+                    }
+                    Created::Shared(v) => {
+                        assert_eq!(v, 88);
+                        shared += 1;
+                    }
+                }
+            }
+            assert_eq!(fresh, 1, "exactly one waiter must become retry leader");
+            assert_eq!(shared, WAITERS - 1, "other waiters must share retry leader's PSO");
+        });
+        assert_eq!(compiles.load(Ordering::Relaxed), 2);
+        assert!(map.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_pso_creation_dedup_and_parallelism() {
+        const WORKERS: usize = 16;
+        const DISTINCT: usize = 8;
+
+        // 1. Before: un-deduplicated concurrent identical-name creates (16 threads, 5ms compile).
+        let un_dedup_runs = AtomicU64::new(0);
+        let start_before = std::sync::Barrier::new(WORKERS);
+        let t_before = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..WORKERS {
+                s.spawn(|| {
+                    start_before.wait();
+                    un_dedup_runs.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                });
+            }
+        });
+        let before_ms = t_before.elapsed().as_secs_f64() * 1e3;
+
+        // 2. After: dedup_create on identical name (16 threads, 5ms compile).
+        let map: FlightMap<u64> = Mutex::new(None);
+        let dedup_runs = AtomicU64::new(0);
+        let start_after = std::sync::Barrier::new(WORKERS);
+        let t_after = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..WORKERS {
+                s.spawn(|| {
+                    start_after.wait();
+                    let _ = dedup_create(
+                        &map,
+                        "bench-same",
+                        || -> Result<u64, ()> {
+                            dedup_runs.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            Ok(1)
+                        },
+                        |_| {},
+                    );
+                });
+            }
+        });
+        let after_ms = t_after.elapsed().as_secs_f64() * 1e3;
+
+        // 3. Parallel distinct names (8 threads, 5ms compile each).
+        let start_par = std::sync::Barrier::new(DISTINCT);
+        let (map_ref, start_par_ref) = (&map, &start_par);
+        let t_par = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for i in 0..DISTINCT {
+                s.spawn(move || {
+                    start_par_ref.wait();
+                    let name = format!("bench-distinct-{i}");
+                    let _ = dedup_create(
+                        map_ref,
+                        &name,
+                        || -> Result<u64, ()> {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            Ok(i as u64)
+                        },
+                        |_| {},
+                    );
+                });
+            }
+        });
+        let par_ms = t_par.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "before_same_name({WORKERS}): {before_ms:.2} ms (compiles={}); after_same_name({WORKERS}): {after_ms:.2} ms (compiles={}); distinct_parallel({DISTINCT}): {par_ms:.2} ms",
+            un_dedup_runs.load(Ordering::Relaxed),
+            dedup_runs.load(Ordering::Relaxed),
+        );
     }
 }

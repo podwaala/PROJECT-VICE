@@ -85,6 +85,7 @@ impl Drop for Flight {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    canonical_root: PathBuf,
 }
 
 impl Cache {
@@ -93,8 +94,10 @@ impl Cache {
         let root = root.into();
         darner_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let canonical_root = std::fs::canonicalize(&root)
+            .with_context(|| format!("canonicalizing {}", root.display()))?;
         let _ = File::create_new(root.join(TOUCHED_SINCE));
-        Ok(Cache { root })
+        Ok(Cache { root, canonical_root })
     }
 
     /// Marks an entry read without [`Cache::get_or_convert`] used, for
@@ -105,9 +108,27 @@ impl Cache {
         }
     }
 
-    pub fn path_for(&self, key: &CacheKey) -> PathBuf {
+    fn path_in(root: &Path, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    pub fn path_for(&self, key: &CacheKey) -> PathBuf {
+        Self::path_in(&self.root, key)
+    }
+
+    fn canonical_path_for(&self, key: &CacheKey) -> PathBuf {
+        Self::path_in(&self.canonical_root, key)
+    }
+
+    /// Runs `work` under the per-key in-flight gate for `key`, deduplicating
+    /// concurrent misses on the same entry across threads and `Cache` handles.
+    pub fn with_flight<T>(&self, key: &CacheKey, work: impl FnOnce(&Path) -> T) -> T {
+        let path = self.path_for(key);
+        let gate_path = self.canonical_path_for(key);
+        let flight = Flight::acquire(&gate_path);
+        let _guard = flight.lock();
+        work(&path)
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -122,10 +143,7 @@ impl Cache {
             return Ok(path);
         }
         // Hash-identical misses in the same cache share one conversion.
-        // Canonicalize the existing root so independent Cache instances and
-        // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?
-            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
+        let gate_path = self.canonical_path_for(&key);
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
         // A preceding converter may have published while we were waiting.
