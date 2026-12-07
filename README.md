@@ -19,6 +19,19 @@
 >
 > Include your GPU, Windows version (10 or 11), and Darner release. Check [docs/troubleshooting.md](docs/troubleshooting.md) first for common errors.
 
+## Project VICE (`project-vice`) — Current Progress
+
+This fork (`https://github.com/podwaala/PROJECT-VICE` / `https://git.gtahub.st/podwala/PROJECT-VICE`) builds on upstream Darner (`c8258f9`) with targeted CPU-overhead reductions across hot runtime paths (`crates/darner-gpu`, `crates/darner-pipeline`):
+
+- **Shader & PSO caching (`shader_cache.rs`, `pipeline.rs`, `pipeline/library.rs`, `cache.rs`):**
+  - Caches `ProgramMeta` inside `VSH2` warm shader-cache entries to skip container re-parsing and `XBCH` inflation (`167.55 → 64.4 ns/iter` median, `~2.60×` faster in `--release` synthetic benchmarks).
+  - Deduplicates concurrent identical shader misses (`Cache::with_flight`: `16 → 1` translates) and concurrent identical PSO compilations (`dedup_create`: `16 → 1` compiles while keeping distinct PSOs parallel).
+- **Barrier & refresh overhead (`list.rs`, `host.rs`):**
+  - Reuses per-thread/legacy barrier scratch vectors (`with_host_barriers`: `10.6 → 6.0 ns/call` median, `~1.77×` faster), deduplicates `kind == 2` UAV barriers within a batch (`dedup_uavs`), and deduplicates deferred range refreshes (`Deferred::schedule_refresh`).
+- **Compact `ReadyReader` & descriptor-table selection (`draw.rs`):**
+  - Replaces the `120-byte` `Clone + Drop` `ReadyReader` (`11.15–11.4 ns/draw`) with a **`32-byte` `Copy` `ReadyReader`** (`needs_drop == false`) using an inline `u64` bitmask for canonical indices `0–63`, an exact recording-scoped `ReadySelections` interner for `>= 64` overflow, and a non-indexed `Few<u32, 16>` construction guard (`6.00 ns/draw` median vs `5.45 ns/draw` baseline in `--release --locked` `draw_zero_alloc_bench`, `0` steady-state allocations).
+- **Validation status:** CPU-only `--release --locked` microbenchmarks, `draw::zero_alloc_tests`, workspace Clippy gates (`-D warnings`), and `cargo xtask policy` pass. End-to-end game FPS A/B benchmarking via the Phase 8B/8D harness is pending.
+
 ## Frame generation: what your card supports
 
 | GPU | Frame generation | Notes & limits |
