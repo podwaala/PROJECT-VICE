@@ -790,6 +790,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Interned sorted-unique descriptor indices (`>= 64`) referenced by
+    /// overflow [`ReadyReader`] entries in `fresh_tables`.
+    ready_selections: ReadySelections,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -895,6 +898,7 @@ impl State {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.fresh_tables.trim();
+        self.ready_selections.clear();
         self.recording = 0;
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2262,6 +2266,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.trim();
+        self.ready_selections.clear();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
         self.root_views.trim();
@@ -6652,22 +6657,27 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Few<u32, 16> = Few::default();
-            for index in &group.indexed {
-                let constant = self.user_value(
-                    compute,
-                    index.constant_slot,
-                    RootType::Constants,
-                    index.constant_dword,
-                );
-                // The shader adds i32 byte offsets and shifts by 5.
-                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
-            }
-            if selected.len() > 1 {
-                selected.sort_unstable();
-                selected.dedup();
-            }
-            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
+            let mut selected_buf: Few<u32, 16>;
+            let (n, selected): (u32, &[u32]) = if !group.indexed.is_empty() {
+                selected_buf = Few::default();
+                for index in &group.indexed {
+                    let constant = self.user_value(
+                        compute,
+                        index.constant_slot,
+                        RootType::Constants,
+                        index.constant_dword,
+                    );
+                    // The shader adds i32 byte offsets and shifts by 5.
+                    selected_buf.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                }
+                if selected_buf.len() > 1 {
+                    selected_buf.sort_unstable();
+                    selected_buf.dedup();
+                }
+                ((group.max_dword / 8).max(selected_buf.last().copied().unwrap_or(0)) + 1, &selected_buf)
+            } else {
+                ((group.max_dword / 8) + 1, &[])
+            };
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
@@ -6709,19 +6719,21 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TableHits, 1);
                 let first = known.first;
+                let (sel_kind, selected_lo) = ReadyReader::encode_inline(selected);
                 // Who reads of it, and as what, as far as [`readable`] goes by it.
                 let reader = ReadyReader {
                     plan: std::ptr::from_ref(plan) as usize,
                     tested_depth: TESTED_DEPTH.get().0,
+                    selected_lo,
                     direct_len: plan.direct.len() as u32,
                     stores: STORES.get(),
                     depth: false,
-                    selected,
+                    sel_kind,
                 };
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = fresh_table_ready_once(group.has_uav);
-                if once && let Some(depth) = known.find_ready(list.epoch(), &reader) {
+                if once && let Some(depth) = known.find_ready(list.epoch(), &reader, selected, &self.ready_selections) {
                     apply_ready_depth(reader.tested_depth, depth);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::stage("tables.hit", &mut mark);
@@ -6736,7 +6748,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for &k in reader.selected.iter() {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -6752,7 +6764,7 @@ impl State {
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    known.note_ready(list.epoch(), reader, depth);
+                    known.note_ready(list.epoch(), reader, depth, selected, &mut self.ready_selections);
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::stage("tables.hit", &mut mark);
@@ -8227,26 +8239,229 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+const SEL_EMPTY: u8 = 0;
+const SEL_MASK64: u8 = 1;
+const SEL_OVERFLOW: u8 = 2;
+
+/// Recording-scoped exact interner for canonical (sorted-unique) dynamically
+/// indexed SRV selection slices containing at least one index `>= 64`.
+///
+/// Cleared alongside `State::fresh_tables` while retaining buffer capacity so
+/// steady-state frames avoid heap allocations and stale-handle aliasing.
+#[derive(Default)]
+struct ReadySelections {
+    words: Vec<u32>,
+    spans: Vec<(u32, u32)>,
+    buckets: Vec<(u64, u16)>,
+}
+
+impl ReadySelections {
+    #[inline]
+    fn hash_slice(slice: &[u32]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = crate::host::AddressHash::default();
+        h.write_usize(slice.len());
+        for &w in slice {
+            h.write_u32(w);
+        }
+        h.finish()
+    }
+
+    #[inline]
+    fn hash_slice_with(slice: &[u32], hasher: fn(&[u32]) -> u64) -> u64 {
+        hasher(slice)
+    }
+
+    #[inline]
+    fn slice(&self, id: u16) -> &[u32] {
+        debug_assert!(id != 0);
+        let (start, len) = self.spans[usize::from(id - 1)];
+        let s = start as usize;
+        &self.words[s..s + len as usize]
+    }
+
+    #[inline]
+    fn slice_span(&self, start: u32, len: u32) -> &[u32] {
+        let s = start as usize;
+        &self.words[s..s + len as usize]
+    }
+
+    fn clear(&mut self) {
+        self.words.clear();
+        self.spans.clear();
+        self.buckets.fill((0, 0));
+    }
+
+    fn required_cap(entries: usize) -> Option<usize> {
+        entries.checked_mul(2)?.max(64).checked_next_power_of_two()
+    }
+
+    fn find_slot_for(&self, selected: &[u32], hash: u64) -> Result<usize, Option<u16>> {
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return Err(None);
+        }
+        let pow2 = cap.is_power_of_two();
+        let mask = cap.wrapping_sub(1);
+        let mut slot = if pow2 { (hash as usize) & mask } else { (hash as usize) % cap };
+        for _ in 0..cap {
+            let (b_hash, b_id) = self.buckets[slot];
+            if b_id == 0 {
+                return Ok(slot);
+            }
+            if b_hash == hash
+                && usize::from(b_id - 1) < self.spans.len()
+                && self.slice(b_id) == selected
+            {
+                return Err(Some(b_id));
+            }
+            slot = if pow2 { (slot + 1) & mask } else { (slot + 1) % cap };
+        }
+        Err(None)
+    }
+
+    #[cfg(test)]
+    fn rehash(&mut self, new_cap: usize) -> bool {
+        self.rehash_with_hasher(new_cap, Self::hash_slice)
+    }
+
+    fn rehash_with_hasher(
+        &mut self,
+        new_cap: usize,
+        hasher: fn(&[u32]) -> u64,
+    ) -> bool {
+        if !new_cap.is_power_of_two() || new_cap < self.spans.len() {
+            return false;
+        }
+        self.buckets.clear();
+        self.buckets.resize(new_cap, (0, 0));
+        let mask = new_cap - 1;
+        for (idx, &(start, len)) in self.spans.iter().enumerate() {
+            let Ok(id) = u16::try_from(idx + 1) else {
+                return false;
+            };
+            let s = start as usize;
+            let hash = Self::hash_slice_with(&self.words[s..s + len as usize], hasher);
+            let mut slot = (hash as usize) & mask;
+            let mut placed = false;
+            for _ in 0..new_cap {
+                if self.buckets[slot].1 == 0 {
+                    self.buckets[slot] = (hash, id);
+                    placed = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if !placed {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn intern(&mut self, selected: &[u32]) -> Option<u16> {
+        self.intern_with_hasher(selected, Self::hash_slice)
+    }
+
+    fn intern_with_hasher(
+        &mut self,
+        selected: &[u32],
+        hasher: fn(&[u32]) -> u64,
+    ) -> Option<u16> {
+        debug_assert!(!selected.is_empty());
+        let hash = Self::hash_slice_with(selected, hasher);
+        let empty_slot = match self.find_slot_for(selected, hash) {
+            Err(Some(existing)) => return Some(existing),
+            Ok(slot) => Some(slot),
+            Err(None) => None,
+        };
+        if self.spans.len() >= usize::from(u16::MAX) {
+            return None;
+        }
+        let Ok(start) = u32::try_from(self.words.len()) else {
+            return None;
+        };
+        let Ok(len) = u32::try_from(selected.len()) else {
+            return None;
+        };
+        self.words.len().checked_add(selected.len())?;
+        let next_entries = self.spans.len().checked_add(1)?;
+        let min_cap = Self::required_cap(next_entries)?;
+        let cap = self.buckets.len();
+        let needs_rehash = cap == 0 || !cap.is_power_of_two() || empty_slot.is_none() || cap < min_cap;
+        let insert_slot = if needs_rehash {
+            let doubled = cap.checked_mul(2).unwrap_or(min_cap);
+            let new_cap = doubled.max(min_cap);
+            if !new_cap.is_power_of_two() || !self.rehash_with_hasher(new_cap, hasher) {
+                return None;
+            }
+            match self.find_slot_for(selected, hash) {
+                Err(Some(existing)) => return Some(existing),
+                Ok(slot) => slot,
+                Err(None) => return None,
+            }
+        } else {
+            empty_slot?
+        };
+        self.words.extend_from_slice(selected);
+        self.spans.push((start, len));
+        let id = u16::try_from(self.spans.len()).ok()?;
+        self.buckets[insert_slot] = (hash, id);
+        Some(id)
+    }
+}
+
 /// A reader whose entries of a [`FreshTable`] were brought up to date at the
 /// table's epoch, plus whether those entries read the tested depth target.
-#[derive(Clone, Default)]
+///
+/// Compact `32-byte` `Copy` representation: `sel_kind == 0` for non-indexed,
+/// `1` for an exact `u64` bitmask of canonical indices `0..64`, and `2` for
+/// a `(start, len)` span into [`State::ready_selections`] when any index `>= 64`.
+#[derive(Clone, Copy, Default)]
 struct ReadyReader {
     plan: usize,
     tested_depth: usize,
+    selected_lo: u64,
     direct_len: u32,
     stores: bool,
     depth: bool,
-    selected: Few<u32, 16>,
+    sel_kind: u8,
 }
 
 impl ReadyReader {
     #[inline]
-    fn same_reader(&self, other: &Self) -> bool {
+    fn matches_scalar(&self, other: &Self) -> bool {
         self.plan == other.plan
             && self.direct_len == other.direct_len
             && self.stores == other.stores
             && self.tested_depth == other.tested_depth
-            && self.selected == other.selected
+    }
+
+    /// Encodes a canonical (sorted, deduplicated) slice of selected descriptor
+    /// indices as an inline `(sel_kind, selected_lo)` pair when all fit `< 64`.
+    #[inline]
+    fn encode_inline(selected: &[u32]) -> (u8, u64) {
+        if selected.is_empty() {
+            return (SEL_EMPTY, 0);
+        }
+        let mut mask = 0u64;
+        for &k in selected {
+            if k >= 64 {
+                return (SEL_OVERFLOW, 0);
+            }
+            mask |= 1u64 << k;
+        }
+        (SEL_MASK64, mask)
+    }
+
+    #[inline]
+    fn pack_span(start: u32, len: u32) -> u64 {
+        u64::from(start) | (u64::from(len) << 32)
+    }
+
+    #[inline]
+    fn unpack_span(packed: u64) -> (u32, u32) {
+        (packed as u32, (packed >> 32) as u32)
     }
 }
 
@@ -8262,21 +8477,64 @@ struct FreshTable {
 }
 
 impl FreshTable {
-    fn find_ready(&self, epoch: u64, reader: &ReadyReader) -> Option<bool> {
-        (self.epoch == epoch)
-            .then(|| self.ready.iter().find(|r| r.same_reader(reader)).map(|r| r.depth))
-            .flatten()
+    #[inline]
+    fn find_ready(
+        &self,
+        epoch: u64,
+        reader: &ReadyReader,
+        selected: &[u32],
+        overflow: &ReadySelections,
+    ) -> Option<bool> {
+        if self.epoch != epoch {
+            return None;
+        }
+        if reader.sel_kind != SEL_OVERFLOW {
+            for r in &self.ready {
+                if r.sel_kind == reader.sel_kind
+                    && r.selected_lo == reader.selected_lo
+                    && r.matches_scalar(reader)
+                {
+                    return Some(r.depth);
+                }
+            }
+        } else {
+            for r in &self.ready {
+                if r.sel_kind == SEL_OVERFLOW && r.matches_scalar(reader) {
+                    let (start, len) = ReadyReader::unpack_span(r.selected_lo);
+                    if overflow.slice_span(start, len) == selected {
+                        return Some(r.depth);
+                    }
+                }
+            }
+        }
+        None
     }
 
-    fn note_ready(&mut self, epoch: u64, mut reader: ReadyReader, depth: bool) {
+    #[inline]
+    fn note_ready(
+        &mut self,
+        epoch: u64,
+        mut reader: ReadyReader,
+        depth: bool,
+        selected: &[u32],
+        overflow: &mut ReadySelections,
+    ) {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.ready.clear();
         }
-        if self.ready.len() < 16 {
-            reader.depth = depth;
-            self.ready.push(reader);
+        if self.ready.len() >= 16 {
+            return;
         }
+        if reader.sel_kind == SEL_OVERFLOW {
+            let Some(id) = overflow.intern(selected) else {
+                return;
+            };
+            let (start, len) = overflow.spans[usize::from(id - 1)];
+            reader.selected_lo = ReadyReader::pack_span(start, len);
+        }
+        reader.depth = depth;
+        self.ready.push(reader);
     }
 }
 
@@ -10161,30 +10419,35 @@ mod record_hash_tests {
 #[cfg(test)]
 mod zero_alloc_tests {
     use super::{
-        Few, FreshTable, ReadyReader, TESTED_DEPTH, apply_ready_depth, fresh_table_ready_once,
-        host_signature, ready_once,
+        Few, FreshTable, ReadyReader, ReadySelections, SEL_EMPTY, SEL_MASK64, SEL_OVERFLOW,
+        TESTED_DEPTH, apply_ready_depth, fresh_table_ready_once, host_signature, ready_once,
     };
 
     #[test]
     fn fresh_table_fits_single_cache_line_bucket() {
-        const { assert!(std::mem::size_of::<ReadyReader>() <= 128); }
-        const { assert!(std::mem::size_of::<FreshTable>() <= 48); }
+        const { assert!(std::mem::size_of::<ReadyReader>() == 32); }
+        const { assert!(std::mem::align_of::<ReadyReader>() == 8); }
+        const { assert!(!std::mem::needs_drop::<ReadyReader>()); }
+        const { assert!(std::mem::size_of::<FreshTable>() <= 40); }
         const { assert!(std::mem::size_of::<((u64, u32, u64), FreshTable)>() <= 64); }
     }
 
     #[test]
     fn ready_reader_layout_and_fresh_table_matching_and_clearing() {
-        const { assert!(std::mem::size_of::<ReadyReader>() <= 128); }
+        const { assert!(std::mem::size_of::<ReadyReader>() == 32); }
+        const { assert!(!std::mem::needs_drop::<ReadyReader>()); }
 
         let mut table = FreshTable { first: 10, epoch: 0, ready: Vec::new() };
+        let mut sels = ReadySelections::default();
         assert_eq!(table.ready.capacity(), 0);
         let r = |plan: usize, direct_len: u32, stores: bool, tested_depth: usize| ReadyReader {
             plan,
             tested_depth,
+            selected_lo: 0,
             direct_len,
             stores,
             depth: false,
-            selected: Few::default(),
+            sel_kind: SEL_EMPTY,
         };
 
         let r0 = r(0x1000, 4, false, 0);
@@ -10192,57 +10455,55 @@ mod zero_alloc_tests {
         let r2 = r(0x1000, 5, false, 0);
         let r3 = r(0x1000, 4, false, 0xdead);
 
-        assert_eq!(table.find_ready(1, &r0), None);
-        table.note_ready(1, r0.clone(), false);
-        assert_eq!(table.find_ready(1, &r0), Some(false));
-        assert_eq!(table.find_ready(1, &ReadyReader { depth: true, ..r0.clone() }), Some(false));
-        assert_eq!(table.find_ready(1, &r1), None);
-        assert_eq!(table.find_ready(1, &r2), None);
-        assert_eq!(table.find_ready(1, &r3), None);
+        assert_eq!(table.find_ready(1, &r0, &[], &sels), None);
+        table.note_ready(1, r0, false, &[], &mut sels);
+        assert_eq!(table.find_ready(1, &r0, &[], &sels), Some(false));
+        assert_eq!(table.find_ready(1, &ReadyReader { depth: true, ..r0 }, &[], &sels), Some(false));
+        assert_eq!(table.find_ready(1, &r1, &[], &sels), None);
+        assert_eq!(table.find_ready(1, &r2, &[], &sels), None);
+        assert_eq!(table.find_ready(1, &r3, &[], &sels), None);
 
-        table.note_ready(1, r1, false);
-        table.note_ready(1, r2.clone(), true);
-        table.note_ready(1, r3.clone(), true);
+        table.note_ready(1, r1, false, &[], &mut sels);
+        table.note_ready(1, r2, true, &[], &mut sels);
+        table.note_ready(1, r3, true, &[], &mut sels);
         assert_eq!(table.ready.len(), 4);
-        assert_eq!(table.find_ready(1, &r2), Some(true));
-        assert_eq!(table.find_ready(1, &r3), Some(true));
+        assert_eq!(table.find_ready(1, &r2, &[], &sels), Some(true));
+        assert_eq!(table.find_ready(1, &r3, &[], &sels), Some(true));
+        assert_eq!(sels.spans.capacity(), 0);
 
         // 5th through 16th are retained; 17th+ are capped at 16.
         for i in 4..20usize {
-            table.note_ready(1, r(0x2000 + i, 1, false, 0), i % 2 == 0);
+            table.note_ready(1, r(0x2000 + i, 1, false, 0), i % 2 == 0, &[], &mut sels);
         }
         assert_eq!(table.ready.len(), 16);
-        assert_eq!(table.find_ready(1, &r(0x2000 + 15, 1, false, 0)), Some(false));
-        assert_eq!(table.find_ready(1, &r(0x2000 + 16, 1, false, 0)), None);
+        assert_eq!(table.find_ready(1, &r(0x2000 + 15, 1, false, 0), &[], &sels), Some(false));
+        assert_eq!(table.find_ready(1, &r(0x2000 + 16, 1, false, 0), &[], &sels), None);
 
         // Advancing epoch clears previous readers while preserving Vec capacity.
         let cap = table.ready.capacity();
-        assert_eq!(table.find_ready(2, &r0), None);
-        table.note_ready(2, r3.clone(), true);
+        assert_eq!(table.find_ready(2, &r0, &[], &sels), None);
+        table.note_ready(2, r3, true, &[], &mut sels);
         assert_eq!(table.epoch, 2);
         assert_eq!(table.ready.len(), 1);
         assert_eq!(table.ready.capacity(), cap);
-        assert_eq!(table.find_ready(2, &r3), Some(true));
-        assert_eq!(table.find_ready(2, &r0), None);
-        assert_eq!(table.find_ready(1, &r3), None);
+        assert_eq!(table.find_ready(2, &r3, &[], &sels), Some(true));
+        assert_eq!(table.find_ready(2, &r0, &[], &sels), None);
+        assert_eq!(table.find_ready(1, &r3, &[], &sels), None);
     }
 
     #[test]
     fn srv_indexed_fresh_table_ready_once_semantics() {
-        let sel = |items: &[u32]| {
-            let mut f = Few::default();
-            for &x in items {
-                f.push(x);
+        let reader_with = |items: &[u32], tested_depth: usize| {
+            let (sel_kind, selected_lo) = ReadyReader::encode_inline(items);
+            ReadyReader {
+                plan: 0x3000,
+                tested_depth,
+                selected_lo,
+                direct_len: 2,
+                stores: false,
+                depth: false,
+                sel_kind,
             }
-            f
-        };
-        let reader_with = |items: &[u32], tested_depth: usize| ReadyReader {
-            plan: 0x3000,
-            tested_depth,
-            direct_len: 2,
-            stores: false,
-            depth: false,
-            selected: sel(items),
         };
 
         // UAV groups stay excluded; SRV groups (indexed or non-indexed) follow ready_once().
@@ -10250,38 +10511,70 @@ mod zero_alloc_tests {
         assert_eq!(fresh_table_ready_once(false), ready_once());
 
         let mut table = FreshTable { first: 0, epoch: 0, ready: Vec::new() };
+        let mut sels = ReadySelections::default();
 
-        // 1-2. Identical selected indices hit; different selected indices miss.
+        // 1-2. Identical selected indices hit; different, prefix, and empty miss.
         let r_a = reader_with(&[1, 4], 0x9000);
         let r_b = reader_with(&[1, 5], 0x9000);
         let r_prefix = reader_with(&[1], 0x9000);
         let r_empty = reader_with(&[], 0x9000);
-        assert_eq!(table.find_ready(1, &r_a), None);
-        table.note_ready(1, r_a.clone(), true);
-        assert_eq!(table.find_ready(1, &reader_with(&[1, 4], 0x9000)), Some(true));
-        assert_eq!(table.find_ready(1, &r_b), None);
-        assert_eq!(table.find_ready(1, &r_prefix), None);
-        assert_eq!(table.find_ready(1, &r_empty), None);
+        assert_eq!(r_a.sel_kind, SEL_MASK64);
+        assert_eq!(r_empty.sel_kind, SEL_EMPTY);
+        assert_eq!(table.find_ready(1, &r_a, &[1, 4], &sels), None);
+        table.note_ready(1, r_a, true, &[1, 4], &mut sels);
+        assert_eq!(table.find_ready(1, &reader_with(&[1, 4], 0x9000), &[1, 4], &sels), Some(true));
+        assert_eq!(table.find_ready(1, &r_b, &[1, 5], &sels), None);
+        assert_eq!(table.find_ready(1, &r_prefix, &[1], &sels), None);
+        assert_eq!(table.find_ready(1, &r_empty, &[], &sels), None);
+        assert_eq!(sels.spans.capacity(), 0);
 
-        // 3. Spilled (>16) selected indices compare exactly, including at index 16.
-        let many_a: Vec<u32> = (0..17).collect();
-        let mut many_b: Vec<u32> = (0..17).collect();
-        many_b[16] = 99;
+        // 3. >16 selected indices below 64 stay inline in the u64 bitmask without overflow interning.
+        let twenty_lt64: Vec<u32> = (0..20).collect();
+        let mut twenty_lt64_diff = twenty_lt64.clone();
+        twenty_lt64_diff[19] = 63;
+        let r_twenty = reader_with(&twenty_lt64, 0);
+        assert_eq!(r_twenty.sel_kind, SEL_MASK64);
+        table.note_ready(1, r_twenty, false, &twenty_lt64, &mut sels);
+        assert_eq!(table.find_ready(1, &reader_with(&twenty_lt64, 0), &twenty_lt64, &sels), Some(false));
+        assert_eq!(table.find_ready(1, &reader_with(&twenty_lt64_diff, 0), &twenty_lt64_diff, &sels), None);
+        assert_eq!(sels.spans.capacity(), 0);
+
+        // 4. 63 vs 64 boundary and overflow (>=64) exact identity.
+        let r_63 = reader_with(&[0, 63], 0);
+        let r_64 = reader_with(&[0, 64], 0);
+        let r_both = reader_with(&[0, 63, 64], 0);
+        assert_eq!(r_63.sel_kind, SEL_MASK64);
+        assert_eq!(r_64.sel_kind, SEL_OVERFLOW);
+        assert_eq!(r_both.sel_kind, SEL_OVERFLOW);
+        table.note_ready(1, r_63, true, &[0, 63], &mut sels);
+        assert_eq!(sels.spans.len(), 0);
+        assert_eq!(table.find_ready(1, &r_63, &[0, 63], &sels), Some(true));
+        assert_eq!(table.find_ready(1, &r_64, &[0, 64], &sels), None);
+
+        table.note_ready(1, r_64, false, &[0, 64], &mut sels);
+        assert_eq!(sels.spans.len(), 1);
+        assert_eq!(table.find_ready(1, &r_64, &[0, 64], &sels), Some(false));
+        assert_eq!(table.find_ready(1, &r_both, &[0, 63, 64], &sels), None);
+        assert_eq!(table.find_ready(1, &r_63, &[0, 63], &sels), Some(true));
+
+        let many_a: Vec<u32> = (0..16).chain([63, 64]).collect();
+        let mut many_b = many_a.clone();
+        many_b[17] = 99;
         let r_many_a = reader_with(&many_a, 0);
         let r_many_b = reader_with(&many_b, 0);
-        assert!(!r_many_a.selected.many.is_empty());
-        assert_eq!(table.find_ready(1, &r_many_a), None);
-        table.note_ready(1, r_many_a, false);
-        assert_eq!(table.find_ready(1, &reader_with(&many_a, 0)), Some(false));
-        assert_eq!(table.find_ready(1, &r_many_b), None);
+        assert_eq!(r_many_a.sel_kind, SEL_OVERFLOW);
+        assert_eq!(table.find_ready(1, &r_many_a, &many_a, &sels), None);
+        table.note_ready(1, r_many_a, false, &many_a, &mut sels);
+        assert_eq!(table.find_ready(1, &reader_with(&many_a, 0), &many_a, &sels), Some(false));
+        assert_eq!(table.find_ready(1, &r_many_b, &many_b, &sels), None);
 
-        // 4. Epoch invalidation clears cached indexed and non-indexed SRV readers.
-        assert_eq!(table.find_ready(2, &reader_with(&[1, 4], 0x9000)), None);
-        table.note_ready(2, reader_with(&[], 0), false);
-        assert_eq!(table.find_ready(2, &reader_with(&[1, 4], 0x9000)), None);
-        assert_eq!(table.find_ready(2, &reader_with(&[], 0)), Some(false));
+        // 5. Epoch invalidation clears cached indexed and non-indexed SRV readers.
+        assert_eq!(table.find_ready(2, &reader_with(&[1, 4], 0x9000), &[1, 4], &sels), None);
+        table.note_ready(2, reader_with(&[], 0), false, &[], &mut sels);
+        assert_eq!(table.find_ready(2, &reader_with(&[1, 4], 0x9000), &[1, 4], &sels), None);
+        assert_eq!(table.find_ready(2, &reader_with(&[], 0), &[], &sels), Some(false));
 
-        // 5. TESTED_DEPTH restoration on hit preserves prior true state and sets true when hit depth=true.
+        // 6. TESTED_DEPTH restoration on hit preserves prior true state and sets true when hit depth=true.
         TESTED_DEPTH.set((0x9000, false));
         apply_ready_depth(0x9000, false);
         assert_eq!(TESTED_DEPTH.get(), (0x9000, false));
@@ -10290,6 +10583,132 @@ mod zero_alloc_tests {
         apply_ready_depth(0x9000, false);
         assert_eq!(TESTED_DEPTH.get(), (0x9000, true));
         TESTED_DEPTH.set((0, false));
+    }
+
+    #[test]
+    fn ready_selections_collision_saturation_rehash_and_zero_alloc_parity() {
+        fn constant_hash(_: &[u32]) -> u64 {
+            0xDEAD_BEEF_CAFE_BABEu64
+        }
+
+        // Forced hash collisions (including across rehash) resolve by exact slice equality.
+        let mut sels = ReadySelections::default();
+        let id1 = sels.intern_with_hasher(&[1, 63, 64], constant_hash).unwrap();
+        let id2 = sels.intern_with_hasher(&[1, 63, 65], constant_hash).unwrap();
+        for i in 2u32..40 {
+            sels.intern_with_hasher(&[1, 63, 100 + i], constant_hash).unwrap();
+        }
+        assert!(sels.buckets.len() >= 128);
+        assert_eq!(sels.intern_with_hasher(&[1, 63, 64], constant_hash), Some(id1));
+        assert_eq!(sels.intern_with_hasher(&[1, 63, 65], constant_hash), Some(id2));
+        assert_ne!(id1, id2);
+        assert_eq!(sels.slice(id1), &[1, 63, 64]);
+        assert_eq!(sels.slice(id2), &[1, 63, 65]);
+
+        // Clearing keeps capacity and produces fresh handles without stale matches.
+        let words_cap = sels.words.capacity();
+        sels.clear();
+        assert!(sels.words.is_empty() && sels.spans.is_empty());
+        assert_eq!(sels.words.capacity(), words_cap);
+        assert_eq!(sels.intern(&[9, 64]), Some(1));
+        assert_eq!(sels.slice(1), &[9, 64]);
+
+        // Saturation: existing selections still hit, unseen selections are rejected without aliasing.
+        let mut sat = ReadySelections::default();
+        sat.words.push(777);
+        sat.spans.push((0, 1));
+        sat.words.resize(usize::from(u16::MAX), 7);
+        sat.spans.resize(usize::from(u16::MAX), (1, 1));
+        sat.buckets = vec![(0, 0); 128];
+        let known_hash = ReadySelections::hash_slice(&[777]);
+        sat.buckets[(known_hash as usize) & 127] = (known_hash, 1);
+        assert_eq!(sat.intern(&[777]), Some(1));
+        assert_eq!(sat.intern(&[999]), None);
+
+        let mut table = FreshTable { first: 0, epoch: 0, ready: Vec::new() };
+        let r = ReadyReader {
+            plan: 1,
+            tested_depth: 0,
+            selected_lo: 0,
+            direct_len: 1,
+            stores: false,
+            depth: false,
+            sel_kind: SEL_OVERFLOW,
+        };
+        table.note_ready(1, r, false, &[999], &mut sat);
+        assert!(table.ready.is_empty(), "saturated interner must skip caching new overflow slices");
+
+        // Overflow-safe required_cap, large existing span rehash, and full-bucket termination.
+        assert_eq!(ReadySelections::required_cap(usize::MAX), None);
+        assert_eq!(ReadySelections::required_cap(usize::MAX / 2 + 1), None);
+        assert_eq!(ReadySelections::required_cap(65_535), Some(131_072));
+
+        let mut large = ReadySelections::default();
+        for i in 0u32..4_000 {
+            large.words.push(10_000 + i);
+            large.spans.push((i, 1));
+        }
+        large.buckets = vec![(0, 0); 64];
+        assert_eq!(large.intern(&[99_999]), Some(4_001));
+        assert!(large.buckets.len() >= 8_192);
+        assert_eq!(large.intern(&[10_000]), Some(1));
+        assert_eq!(large.intern(&[13_999]), Some(4_000));
+
+        let mut full_grow = ReadySelections::default();
+        full_grow.words.push(42);
+        full_grow.spans.push((0, 1));
+        full_grow.buckets = vec![(0xBAD, 1); 64];
+        assert_eq!(full_grow.intern(&[43]), Some(2));
+        assert_eq!(full_grow.intern(&[42]), Some(1));
+        assert!(!full_grow.rehash(1));
+        assert!(!full_grow.rehash(65));
+
+        let mut full_sat = ReadySelections::default();
+        full_sat.words.resize(usize::from(u16::MAX), 7);
+        full_sat.spans.resize(usize::from(u16::MAX), (0, 1));
+        full_sat.buckets = vec![(0xBAD, 1); 64];
+        assert_eq!(full_sat.intern(&[999]), None);
+
+        // Non-indexed guarded checksum parity and zero interner allocation.
+        let mut t_guard = FreshTable { first: 0, epoch: 0, ready: Vec::with_capacity(4) };
+        let mut sels_empty = ReadySelections::default();
+        let mut acc_guarded = 0u64;
+        let mut acc_unguarded = 0u64;
+        let max_dword = 40u32;
+        for i in 0..64usize {
+            let epoch = (i >> 3) as u64 + 1;
+            let n_guard = (max_dword / 8) + 1;
+            let (sk_g, lo_g) = ReadyReader::encode_inline(&[]);
+            let rg = ReadyReader {
+                plan: 0x8000 + (i & 3),
+                tested_depth: 0,
+                selected_lo: lo_g,
+                direct_len: 6,
+                stores: false,
+                depth: false,
+                sel_kind: sk_g,
+            };
+            let hit_g = t_guard.find_ready(epoch, &rg, &[], &sels_empty);
+            if hit_g.is_none() {
+                t_guard.note_ready(epoch, rg, false, &[], &mut sels_empty);
+            }
+            acc_guarded = acc_guarded
+                .wrapping_add(u64::from(n_guard))
+                .wrapping_add(u64::from(hit_g.unwrap_or(false)));
+
+            let mut f: Few<u32, 16> = Few::default();
+            if f.len() > 1 {
+                f.sort_unstable();
+                f.dedup();
+            }
+            let n_un = (max_dword / 8).max(f.last().copied().unwrap_or(0)) + 1;
+            acc_unguarded = acc_unguarded.wrapping_add(u64::from(n_un));
+        }
+        assert_eq!(acc_guarded, acc_unguarded);
+        assert_eq!(sels_empty.words.capacity(), 0);
+        assert_eq!(sels_empty.spans.capacity(), 0);
+        assert_eq!(sels_empty.buckets.capacity(), 0);
+        assert_eq!(t_guard.ready.capacity(), 4);
     }
 
     #[test]
@@ -10421,7 +10840,7 @@ mod zero_alloc_tests {
 
     /// Opt-in release microbenchmark comparing per-draw state paths:
     /// baseline (`Vec<u32>` + SipHash + `Arc::clone` + 40-byte tuple) vs
-    /// optimized (`Few<u32, 16>` + `AddressHash` + borrowed `&Arc` + 24-byte `ReadyReader`).
+    /// optimized (`Few<u32, 16>` + `AddressHash` + borrowed `&Arc` + 32-byte `ReadyReader`).
     #[test]
     #[ignore]
     fn draw_zero_alloc_bench() {
@@ -10481,6 +10900,7 @@ mod zero_alloc_tests {
 
         // Optimized loop
         let mut fast_table = FreshTable { first: 0, epoch: 0, ready: Vec::new() };
+        let mut fast_sels = ReadySelections::default();
         let mut fast_acc = 0u64;
         let t_fast = Instant::now();
         for i in 0..DRAWS {
@@ -10494,20 +10914,21 @@ mod zero_alloc_tests {
                 sel.dedup();
             }
             fast_acc = fast_acc.wrapping_add(u64::from(*sel.last().unwrap_or(&0)));
-            // FreshTable::ready packed 24-byte ReadyReader in Vec<ReadyReader>
+            // FreshTable::ready packed 32-byte ReadyReader in Vec<ReadyReader>
             let epoch = (i >> 3) as u64 + 1;
             let reader = ReadyReader {
                 plan: 0x8000usize + (i & 3),
                 tested_depth: 0x5000usize,
+                selected_lo: 0,
                 direct_len: 6,
                 stores: false,
                 depth: false,
-                selected: Few::default(),
+                sel_kind: SEL_EMPTY,
             };
-            if let Some(depth) = fast_table.find_ready(epoch, &reader) {
+            if let Some(depth) = fast_table.find_ready(epoch, &reader, &[], &fast_sels) {
                 fast_acc = fast_acc.wrapping_add(u64::from(depth));
             } else {
-                fast_table.note_ready(epoch, reader, false);
+                fast_table.note_ready(epoch, reader, false, &[], &mut fast_sels);
             }
             // root_srv_slots AddressHash + borrowed Arc hit (zero atomic)
             let lookup = black_box(keys[i & 15]);
@@ -10522,7 +10943,7 @@ mod zero_alloc_tests {
         let fast_ns = t_fast.elapsed().as_nanos() as f64;
 
         println!(
-            "Per-draw state ({DRAWS} draws): baseline(Vec+SipHash+Arc::clone+40B)={:.1} ns/draw | zero_alloc(Few+AddressHash+borrow+24B)={:.1} ns/draw | speedup={:.2}x",
+            "Per-draw state ({DRAWS} draws): baseline(Vec+SipHash+Arc::clone+40B)={:.1} ns/draw | zero_alloc(Few+AddressHash+borrow+32B)={:.1} ns/draw | speedup={:.2}x",
             base_ns / DRAWS as f64,
             fast_ns / DRAWS as f64,
             base_ns / fast_ns
