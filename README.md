@@ -2,291 +2,98 @@
 
 # Darner
 
-**Darner is an emulator for Xbox Series X|S games on Windows PCs.** It runs a game's own code
-natively and emulates the console's system and graphics, from files **you** supply. It is in
-early development: one game runs so far, and compatibility with others varies.
+**Darner is a compatibility layer / emulator for Xbox Series X|S titles on Windows PCs.** It runs a title's native x86-64 executable directly and translates the console's system services, Direct3D 12.X calls, and RDNA2 shaders to host Windows/D3D12 using files **you** supply. Development is early: one title runs so far, and compatibility with others varies.
 
-> **Legally obtained games only.** This repository contains no game files, code or assets. You
-> need a game you own, dumped by you from your own console. We only give help for legally
-> obtained and dumped games, and we don't say where to get games. Darner is not affiliated with
-> or endorsed by Microsoft, by any game's developer or publisher, or by NVIDIA. See
-> [docs/asset-policy.md](docs/asset-policy.md).
+> **Legally obtained games only.** This repository contains no game files, code, or assets. You must supply a legal dump from your own console. We only support legally obtained dumps and do not provide sources for games. Darner is not affiliated with or endorsed by Microsoft, NVIDIA, or any game developer or publisher. See [docs/asset-policy.md](docs/asset-policy.md).
 
-> **Reporting a problem?** Please attach the logs from the run that went
-> wrong. Without them we can only guess. The easy way is one zip:
+> **Reporting a problem?** Always attach logs from the failing run—without them we can only guess.
 >
-> - **In the game**: F1, PAGE: TOOLS, then **ZIP LOGS FOR A BUG REPORT**.
-> - **After a crash**: in the folder with `darner.exe`, type `cmd` into File
->   Explorer's address bar and press Enter, then run `darner.exe zip-logs`.
+> - **In-game:** Press `F1` → **PAGE: TOOLS** → **ZIP LOGS FOR A BUG REPORT**.
+> - **After a crash:** Open `cmd` in the folder containing `darner.exe` and run `darner.exe zip-logs`.
 >
-> Either way File Explorer opens on `darner-logs-<date>-<time>.zip` in
-> `%LOCALAPPDATA%\darner\reports\`: **attach that zip**. It holds the newest play
-> log and crash logs listed below, packed to about a tenth of their size, and
-> nothing else (no saves, settings or game files). The user folder in paths is
-> written as `%USERPROFILE%`; short `NAME~1` paths and the user name elsewhere in
-> the text are not replaced, so look through the logs before you post them.
+> Both open File Explorer to `darner-logs-<date>-<time>.zip` under `%LOCALAPPDATA%\darner\reports\` containing the newest play log and crash logs (no saves, settings, or game files). `%USERPROFILE%` is redacted in paths, though short `NAME~1` paths and usernames in free text are not—review logs before posting.
 >
-> If that does not work, attach **both** logs by hand. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer for the default paths below. With `DARNER_HOME` set,
-> look for `logs` there. `darner.exe config` shows the active `data_dir` for crash logs.
+> If zipping fails, attach **both** logs manually (paste `%LOCALAPPDATA%` into File Explorer, or check `logs` under `DARNER_HOME`; `darner.exe config` prints the active `data_dir`):
+> 1. **Play log** (`%LOCALAPPDATA%\darner\logs\`): newest `darner-play-<date>-<time>-<number>.log` (from `darner.exe`) or `darner-nvidia-<date>-<time>-<pid>.log` (from the script launcher), shown on the `Log: ...` startup line.
+> 2. **Crash log**: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log` and, if generated, the newest `darner-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\Darner\data\<title id>\temp\`.
 >
-> 1. **The play log**, in `%LOCALAPPDATA%\darner\logs\`: the newest
->    `darner-play-<date>-<time>-<number>.log` (from `darner.exe`) or
->    `darner-nvidia-<date>-<time>-<pid>.log` (from the script launcher). The window
->    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log`, and,
->    if there is one from that run, the newest `darner-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\Darner\data\<title id>\temp\`.
->
-> Also say which GPU, Windows version (10 or 11) and release you used.
->
-> Many errors already have an answer in
-> [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
+> Include your GPU, Windows version (10 or 11), and Darner release. Check [docs/troubleshooting.md](docs/troubleshooting.md) first for common errors.
 
 ## Frame generation: what your card supports
 
-| Your card | Frame generation | Limits |
+| GPU | Frame generation | Notes & limits |
 | --- | --- | --- |
-| GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
-| Other cards (no DLSS) | **None** | FSR 3 frame generation needs DLSS upscaling on, on both consoles |
+| **GeForce RTX 40 / RTX 50** | **DLSS Frame Generation** | Up to 2x on RTX 40; 3x–6x requires RTX 50 |
+| **GeForce RTX 20 / RTX 30** | **AMD FSR 3 Frame Generation**, or **DLSS MFG via [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)** (`F1` → `MFG UNLOCKER`; see [below](#mfg-unlocker)) | FSR 3 is capped at **2x**. MFG Unlocker is an unsupported third-party mod (NVIDIA restricts DLSS FG to RTX 40+). DLSS upscaling works natively on RTX 20/30, so the Series X profile works |
+| **Other GPUs (no DLSS)** | **None** | FSR 3 frame generation requires DLSS upscaling on both console profiles |
 
-- **At every start the game tells you** which one your card runs, and why
-  not if it can't, at the top of the picture for the first 30 seconds (and
-  in the console window).
-- **F1 menu, FRAME GEN TYPE**: AUTO (DLSS where the card has it, else FSR 3),
-  DLSS, or FSR 3 (also on an RTX 40/50, if you prefer it). FRAME GENERATION
-  switches it off or on.
-- FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
-  other than 1280x720; with DLSS off the start says what was turned off).
-- FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
-  `amd_fidelityfx_framegeneration_dx12.dll`; FSR 4 upscaling also
-  `amd_fidelityfx_upscaler_dx12.dll`, about 85 MB in all). They are AMD's and
-  not part of this program. On a card without DLSS frame generation (or with
-  FSR 3 chosen in F1) the first start of `darner.exe` asks once whether to
-  download them from AMD's own GitHub (the FidelityFX SDK);
-  `darner.exe get-fsr` does it later, and `Get-AMD-FSR.cmd` does it for the
-  script launcher. Each file is checked against the copy this fork was tested
-  with, and only loaded with AMD's valid signature. A `fidelityfx` folder next
-  to `darner.exe`, or `DARNER_FIDELITYFX_DIR`, works too.
+- **Startup status:** At launch, Darner displays which frame-generation path is active (or why it is disabled) at the top of the screen for 30 seconds and in the console.
+- **F1 selection:** Set **FRAME GEN TYPE** to `AUTO` (DLSS where supported, otherwise FSR 3), `DLSS`, or `FSR 3` (also selectable on RTX 40/50), and toggle **FRAME GENERATION** as needed.
+- **Requirements:** FSR 3 requires DLSS upscaling enabled on both console profiles (as does any Series S resolution other than `1280x720`; if DLSS is off, startup reports what was disabled).
+- **AMD FidelityFX DLLs:** FSR 3 requires `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` (plus `amd_fidelityfx_upscaler_dx12.dll` for FSR 4 upscaling, ~85 MB total). On cards without DLSS FG (or with FSR 3 selected), `darner.exe` offers once on first launch to download them from AMD's FidelityFX SDK GitHub releases. You can also run `darner.exe get-fsr` or `Get-AMD-FSR.cmd`, or place them in a `fidelityfx` folder beside `darner.exe` / set `DARNER_FIDELITYFX_DIR`. Each DLL is verified against its expected hash and AMD signature.
 
 ## Quick start: how to run it
 
-**The easy way: one file, nothing to build**
+### Prebuilt release (one executable, no build needed)
 
-1. Download `darner.exe` from the
-   [latest release](https://git.gtahub.st/TrustNo1/Darner/releases/latest).
-2. Put it into the folder of **your own dump** of the title's Xbox Series
-   folder, next to `game_scarlett_master.exe`.
-3. Double-click it. Windows may say the publisher is unknown (the file is not
-   signed): "More info", then "Run anyway".
+1. Download `darner.exe` from the [latest release](https://git.gtahub.st/TrustNo1/Darner/releases/latest).
+2. Place `darner.exe` in your own Xbox Series dump folder next to `game_scarlett_master.exe`.
+3. Double-click `darner.exe` (if SmartScreen warns about an unsigned publisher: **More info** → **Run anyway**).
 
-Every setting of the in-game **F1** menu, what it does and what it costs, is explained in
-[The F1 menu: every setting explained](#the-f1-menu-every-setting-explained).
+All in-game **F1** menu options and their performance impact are documented in [The F1 menu: every setting explained](#the-f1-menu-every-setting-explained).
 
-Use **F1 > Display and Info > Interface Language** to select a language, then save and
-restart. The menu includes System Language and every bundled language. For a single CLI
-session, use `--language zh-CN`
-or set `DARNER_MENU_LANGUAGE`. An explicit CLI language takes precedence over the environment,
-the saved setting and the system language. Untranslated messages use English.
+### Language, preload workers, and button prompts
 
-To add a language, copy `locales/en.json` to a new JSON file under `locales/`. Set its
-`tag` (for example, `fr-FR`) and `name` (for example, `Français`), and replace the message
-values. Keep the keys and numbered placeholders as written. Remove entries you want to leave
-in English. Rebuild Darner to include the catalog in the executable and the F1 language list.
-The PowerShell and batch launchers load the same language files directly.
+- **Interface language:** Set **F1 > Display and Info > Interface Language**, then save and restart (`System Language` or any bundled locale). For a single CLI run, pass `--language zh-CN` or set `DARNER_MENU_LANGUAGE` (CLI > env > saved setting > system language; missing keys fall back to English).
+  - To contribute a language, copy `locales/en.json` to `locales/<tag>.json`, update `tag` and `name` (e.g. `fr-FR`, `Français`), translate values while keeping keys and numbered placeholders intact, remove untranslated entries, and rebuild Darner. The PowerShell and batch launchers load `locales/` directly.
+- **Precompile workers:** **F1 > Tools > Precompile Workers** sets the worker count for the next shader/pipeline preload (`Auto` uses defaults). From the CLI: `darner preload --jobs 6` or `darner play --preload --set DARNER_PRELOAD_JOBS=6` (PowerShell launcher: `-PrecompileJobs 6 -Language zh-CN`).
+- **Button prompts:** Follow F1 settings—Xbox by default, keyboard keys when `CONTROLS` is `KEYBOARD` or `MOUSE AND KEYBOARD` is on, PlayStation icons when `CONTROLS` is `DUALSENSE`, `DARNER_PROMPTS=playstation`, or a PlayStation pad is connected at startup (`DARNER_PROMPTS=xbox` forces Xbox icons). Animated hold prompts keep their original icons, and custom M&K `bindings.ini` keeps gamepad icons. See [docs/playstation-prompts.md](docs/playstation-prompts.md).
 
-**F1 > Tools > Precompile Workers** saves the worker count for the next shader and pipeline
-preload. Auto uses each step's usual default. To set the count from the command line, use
-`darner preload --jobs 6` or `darner play --preload --set DARNER_PRELOAD_JOBS=6`.
-The PowerShell launcher accepts `-PrecompileJobs 6` and `-Language zh-CN`.
+### Runtime downloads, paths, and first-launch shader compilation
 
-Prompts follow the F1 settings: Xbox button prompts by default, keyboard keys
-when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, PlayStation buttons when
-CONTROLS is DUALSENSE, `DARNER_PROMPTS=playstation` is set, or a PlayStation
-pad is connected at the start (`DARNER_PROMPTS=xbox` keeps the Xbox pictures,
-with a PlayStation pad connected or mouse and keyboard on)
-([docs/playstation-prompts.md](docs/playstation-prompts.md)).
-Animated hold prompts keep their original icons. A custom mouse-and-keyboard
-bindings file keeps the gamepad pictures.
+- **NVIDIA DLSS / Frame Generation (~70 MB):** First launch offers once to download NVIDIA's Streamline/DLSS files from NVIDIA's GitHub. Declining still runs the game using its built-in upscaling without frame generation.
+- **Data location (`%LOCALAPPDATA%\darner`):** Settings, saves, caches, logs, and downloaded SDKs live under `%LOCALAPPDATA%\darner` by default.
+  - To relocate to another drive, set `$env:DARNER_HOME = 'E:\Darner Data'` (or persist via `setx DARNER_HOME "E:\Darner Data"` in a new terminal), using an absolute path outside the repo. Verify with `.\darner.exe config`. Copy existing `data` while closed or set `DARNER_DATA_DIR` to keep saves.
+  - `DARNER_CACHE_DIR` and `DARNER_DATA_DIR` override `[paths]` in `darner.toml`, which in turn override `DARNER_HOME` defaults. The Pareto launcher uses `cache-pareto` unless `DARNER_CACHE_DIR` is set.
+- **Windows 10 D3D12 Agility SDK (~22 MB):** Windows 10's built-in D3D12 stops at Shader Model 6.5, whereas translated shaders require 6.6 (without it, the game exits to black within seconds). First launch offers to fetch `D3D12Core.dll` from nuget.org into `D3D12\` beside `darner.exe` (verified against Microsoft's signature and SHA-256). Manual helpers: `darner.exe get-d3d12`, `Get-D3D12.cmd` (into `target\release\D3D12`), and automatic handling in `scripts\build-darner.ps1` / `PLAY_FRAMEGEN.cmd`. Windows 11 uses its native runtime. Existing `D3D12` folders (e.g. `1.618`, `1.620`) are honored at their `D3D12Core.dll` version (builds before v2026.11.27.6 required `1.614` to avoid `0x887E0003`).
+- **System requirements:** Windows 10 or 11 (x64), 32 GB+ RAM, SSD, and an NVIDIA GeForce RTX GPU with a recent driver.
+- **First-start shader preload:** Each new `darner.exe` version translates and compiles shaders before the first frame (cached under `%LOCALAPPDATA%\darner\warmed`, or pre-populated with `darner preload --all`). To use the older 10-second warmup restart behavior instead, pass `--set DARNER_WARMUP_RESTART=10`.
+- <a id="mfg-unlocker"></a>**RTX 20 / 30 DLSS MFG via [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (third-party mod):** Disabled by default (`F1` → `MFG UNLOCKER` → `ON`, then restart). Not made, supported, or tested on RTX 20/30 by NVIDIA or this fork. When enabled with DLSS on and `FRAME GENERATION` ≥ `2X`, the next start downloads v1.7.2 (~5 MB, SHA-256 verified) to `%LOCALAPPDATA%\darner\mfg-unlocker` and loads it (`FRAME GEN: DLSS, UNLOCKED BY A MOD`). Generated frames only appear in-game while the window is focused (not on title/loading screens). `darner.exe get-mfg` downloads it manually; `Backspace` opens the mod's overlay; `RTXMFG-*` files are written next to `darner.exe`. If unstable, turn it off in `F1` or set `DARNER_MFG_UNLOCKER=` in `%LOCALAPPDATA%\darner\darner-settings.txt`. Supported alternative on RTX 20/30: FSR 3 (2x). A `winmm.dll` copy beside `darner.exe` also still works.
+- **DLSS Enabler (RTX 20 / 30):** [DLSS Enabler](https://www.nexusmods.com/site/mods/757) is another third-party option (tested on RTX 2080 with the script launcher for 2x–6x); see [docs/dlss.md](docs/dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours) for setup and caveats.
 
-- The first start asks once whether to download NVIDIA's DLSS and frame
-  generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
-  and are not part of this program; say no and the game still runs, with its
-  own upscaling and no frame generation.
-- Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
-  `%LOCALAPPDATA%\darner`. The one exception is on Windows 10. Its own Direct3D 12
-  stops at shader model 6.5, and the game's translated shaders need 6.6. Without
-  6.6 the game shows a black screen and closes within seconds. So the first start
-  there offers to fetch Microsoft's newer Direct3D 12 runtime (the D3D12 Agility
-  SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
-  folder beside `darner.exe`. `darner.exe get-d3d12` does the same by hand,
-  `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
-  and `scripts\build-darner.ps1` (and `PLAY_FRAMEGEN.cmd`)
-  runs it when that folder is missing and no device runs shader model 6.6.
-  The file is checked against Microsoft's signature and the tested SHA-256.
-  Windows 11 keeps using its own runtime. A `D3D12` folder that is already
-  there, for example from another guide (1.618, 1.620), is used
-  at the version of its `D3D12Core.dll`. Before v2026.11.27.6 that version
-  had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003` (the
-  fix in .4 and .5 did not take effect).
-- To use another drive, set `$env:DARNER_HOME = 'E:\Darner Data'` in
-  PowerShell, then run `.\darner.exe config` in that window to check the cache
-  and save directories. For future launches, run `setx DARNER_HOME "E:\Darner Data"`
-  and open a fresh terminal from Start. Use an absolute path outside the repository.
-  Darner creates missing directories. Existing files stay in their original location.
-  To keep using existing saves, copy the `data` folder with the game closed or
-  point `DARNER_DATA_DIR` at the existing folder.
-- `DARNER_CACHE_DIR` and `DARNER_DATA_DIR` each override the corresponding
-  `[paths]` entry in `darner.toml`. Those entries take precedence over the
-  `cache` and `data` defaults under `DARNER_HOME`. The Pareto launcher uses
-  `cache-pareto` unless `DARNER_CACHE_DIR` is set. GPU drivers and third-party
-  SDKs manage their own internal caches separately.
-- You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
-  GeForce RTX card with a recent driver. This repository and its releases
-  contain no game files.
-- **The first start of each new version makes every shader first.** A new
-  `darner.exe`, with DLSS frame generation on, runs at about 14 fps on its first
-  start and normally from then on. So the first start translates and builds
-  every shader before the game's first frame, says so on the console, and then
-  plays at the usual frame rate. It takes a while, and it doesn't happen again
-  for that version (a mark is kept in `%LOCALAPPDATA%\darner\warmed`; a
-  `darner preload --all` of the game folder run beforehand leaves it too). The
-  older behaviour, play ten seconds and start the game again, is still there:
-  `--set DARNER_WARMUP_RESTART=10`.
-- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
-  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
-  mod.** The fork supports loading it, but the mod is someone else's: it is not
-  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
-  later) or by this fork, and we have not tested it on an RTX 20 or 30
-  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
-  restart. On, the next start
-  downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
-  checked against the SHA-256 its author published) into
-  `%LOCALAPPDATA%\darner\mfg-unlocker`, and every start loads it. Nothing is
-  renamed or copied. The script launcher loads it too
-  (`scripts\build-darner.ps1`, and Steam through it): before, only
-  `darner play` did, so a start from the script carried the switch and no mod.
-  What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
-  GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
-  mod is left out rather than loaded for nothing, and the start says so.
-  Generated frames appear only in the game itself, with its window focused —
-  not on the title screen or while loading. The start's notice then reads
-  `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
-  you type y). `darner.exe get-mfg` downloads it by hand. The mod writes its own
-  `RTXMFG-...` logs and settings beside `darner.exe`, and Backspace opens its
-  menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
-  loaded. If the game crashes or frame generation fails, turn it off in F1 (or
-  add `DARNER_MFG_UNLOCKER=` to `%LOCALAPPDATA%\darner\darner-settings.txt`).
-  FSR 3 frame generation (2x) is the fully supported way on those cards. A
-  `winmm.dll` copy of the mod beside `darner.exe` still works too.
-- RTX 20 and 30 cards can also run
-  [DLSS Enabler](https://www.nexusmods.com/site/mods/757) (not ours either;
-  tried on an RTX 2080 with the script launcher): frame generation from 2x to
-  6x by Streamline's count. It takes four steps of set-up and has known faults,
-  in [docs/dlss.md](docs/dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours).
+### Selecting a GPU on multi-GPU systems
 
-**Choosing a GPU on a PC with more than one**
-
-If Darner picks a different GPU than you intended, open PowerShell in the
-folder containing `darner.exe`. Set `DARNER_ADAPTER` and launch from the same
-window.
+If Darner picks the wrong adapter, set `DARNER_ADAPTER` to a case-insensitive substring of the desired GPU name before launching:
 
 ```powershell
 $env:DARNER_ADAPTER = 'RTX 5070 Ti'
 .\darner.exe
 ```
 
-Replace `RTX 5070 Ti` with a distinctive part of your GPU's name. Darner
-uses the first hardware adapter whose name contains that text, ignoring case.
-If no name matches, it uses its default selection. Check the `adapter` field
-on the `host device on the card` line in the play log to see which GPU it chose.
+Check the `adapter` field on the `host device on the card` line in the play log to confirm which GPU was selected.
 
-**In the game**
+### In-game controls & overlays
 
-In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save and restart to apply it. Auto keeps the mixed input behavior. Keyboard uses keyboard gamepad emulation. Mouse capture remains a separate setting for Auto and Keyboard. Gamepad accepts XInput and uses native Sony HID when XInput is unavailable. DualSense (Native) reads the original DualSense and DualSense Edge over USB or Bluetooth, even if a virtual XInput pad is present.
+In **F1 > CONTROLS**, choose `Auto`, `Keyboard`, `Gamepad`, or `DualSense (Native)` (save and restart to apply):
+- `Auto`: mixed input; `Keyboard`: keyboard-emulated gamepad; `Gamepad`: XInput with native Sony HID fallback; `DualSense (Native)`: direct USB/Bluetooth DualSense and DualSense Edge input even when a virtual XInput pad exists.
+- **F1:** Opens the settings overlay (keyboard arrows + `Enter`, or mouse hover/click/wheel, right-click back/close).
+  - **Controller navigation in F1:** Off by default. Set `DARNER_MENU_PAD=menu` (D-pad, `A`/Cross, `B`/Circle in slot 0 when F1 is open) or `DARNER_MENU_PAD=1` (also toggles F1 with `L3+R3` pressed within 250 ms). In **Key Bindings**, press `A` on a row then press a key or mouse button (`B` cancels).
+- **F3:** Toggles the live stats panel (FPS, frame time, frame gen, draws, GPU/memory stats).
+- **F8:** Toggles vehicle camera auto-center bypass live (bypassed by default; `DARNER_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
+- **F9** / **`[`** / **`]`**: Toggles mouse capture (`F9`) and steps mouse sensitivity down/up by 15%.
+- **Supported gamepads:** XInput (Xbox), PlayStation 4/5, and generic DirectInput/HID pads (e.g. DragonRise `0079:0126`; an Xbox pad takes priority when connected; generic pads lack rumble). Run `darner.exe pads` to inspect button numbers and remap via `DARNER_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12` (`A,B,X,Y,LB,RB,LT,RT,View,Menu,LS,RS`) in `darner-settings.txt`. Set `DARNER_GENERIC_PADS=0` or `DARNER_DUALSENSE=0` to disable them.
+- **Native 1:1 mouse aiming & keyboard (`DARNER_NATIVE_MOUSE=1` default; `=0` falls back to `DARNER_MOUSE_CAPTURE`):**
+  - **Camera & menus:** Raw mouse deltas drive 1:1 camera radians with ADS/zoom scaling and auto-release/restore the cursor on Pause, Map, Shop/Modal UI, and `F1`.
+  - **World Map (`DARNER_MENU_MOUSE=1` default):** `LMB` drag (>4 px) or `MMB` drag pans; `LMB` click = `A`, `MMB` click = `X`, `RMB` = `B`, wheel = cursor-pivot zoom, `Mouse4`/`Mouse5` = `LB`/`RB`.
+  - **In-game menus (`DARNER_MENU_MOUSE=1` default):** Hover selects, `LMB` = `A`, `RMB` = `B`, wheel = `Up`/`Down`, `Mouse4`/`Mouse5` = `LB`/`RB`.
+  - **On foot / aircraft:** `WASD` move/pitch, `LMB` = RT, `RMB` = LT, `MMB`/`H`/`Ctrl` = R3, `Shift`/`F` = L3, `Space`/`Enter` = A, `R`/`Backspace` = B, `X`/`Y`, `Q` = LB, `E` = RB, `Esc` = Menu, `Tab` = View, Arrows = D-pad (without a pad attached, `IJKL` + `Z`/`C` also drive right stick/triggers).
+  - **Radial wheel (`Q`):** Mouse movement selects sectors; wheel cycles sub-slot items via `RT`/`LT` (`DARNER_WHEEL_SCROLL_INVERT=1` inverts).
+  - **Driving:** `W` = RT, `S` = LT, `A`/`D` steer, `LShift`/`LCtrl` pitch (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3 (look behind); with radial wheel closed, `RMB` = LB / `LMB` = RB.
+  - **Tuning:** `DARNER_MOUSE_SENS` (`0.0015`), `DARNER_MOUSE_INVERT_Y=1`, `DARNER_WHEEL_SENS` (`0.008`), `DARNER_WHEEL_SCROLL_INVERT=1`, `DARNER_MAP_DRAG_SENS` (`2.5`), `DARNER_MAP_DRAG_INVERT=1`, `DARNER_MENU_MOUSE=0`, `DARNER_VEHICLE_AUTO_CENTER=1`, `DARNER_NATIVE_MOUSE=0` (uses `bindings.ini` with **F1 > MOUSE AND KEYBOARD**).
 
-- **F1** brings up the settings menu (arrow keys + Enter, or mouse hover,
-  left-click `<`/`>`/actions, right-click back/close, and scroll wheel): DLSS,
-  frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
-- For controller navigation in F1, set `DARNER_MENU_PAD=menu` before
-  launch. Open F1 with the keyboard or a spare controller button mapped
-  to F1 in your input software. On the physical pad in slot 0, D-pad
-  up/down picks a row, left/right changes its value, A (Cross) activates it
-  and B (Circle) goes back. Select **STATS PANEL (F3)** to toggle F3.
-- To also open or close F1 with L3+R3, use `DARNER_MENU_PAD=1`. Press the
-  two sticks within 250 ms of each other while they overlap. Release both
-  to rearm. When the game uses that pad, both clicks reach it on their original samples,
-  so this shortcut can also trigger a game binding. Use `menu` with a
-  dedicated F1 binding if the game uses that combination.
-- Controller navigation is off by default. It takes only fresh navigation
-  presses while F1 is open, focused and has no controller toggle pending.
-  A consumed press stays held back until release or focus loss. In the
-  background the full pad passes through. Other controller slots, analog
-  sticks and triggers pass through.
-- In mouse and keyboard mode, the menu can still read the slot-zero XInput
-  pad while the game keeps its keyboard and mouse input. In **Key Bindings**,
-  select a row with A, then press the keyboard key or mouse button to assign.
-  B cancels a pending assignment or returns to Settings.
-- **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
-  memory numbers).
-- **Pads**: Xbox (XInput) pads, PlayStation 4 and 5 pads, and generic HID
-  pads (DirectInput pads), such as the no-name USB pads sold as "PC
-  Controller" or "USB Gamepad" (tested with a DragonRise "PC Controller",
-  0079:0126). An Xbox pad, while one is connected, is read instead of them.
-  Generic pads do not rumble. Their buttons follow the PlayStation
-  look-alike layout (Logitech and Nintendo pads get those makers' usual
-  numbering, not tested here). A flight stick or a wheel is read as a pad
-  too; if one moves the camera by itself, turn generic pads off (below). If
-  yours comes out wrong, run `darner.exe pads` in a command prompt and
-  press each button: it shows the number each one sends. Then add a line
-  `DARNER_PAD_BUTTONS=` to `%LOCALAPPDATA%\darner\darner-settings.txt`,
-  with the numbers for A,B,X,Y,LB,RB,LT,RT,View,Menu,LS,RS (A is the bottom
-  button). The default is `DARNER_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12`.
-  `DARNER_GENERIC_PADS=0` turns generic pads off (`DARNER_DUALSENSE=0`
-  turns off only the PlayStation pads).
-- **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
-  `DARNER_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
-- **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
-  sensitivity down/up by 15%.
-- **Native 1:1 mouse aiming & keyboard controls** (`DARNER_NATIVE_MOUSE=1` by
-  default; `=0` falls back to `DARNER_MOUSE_CAPTURE`):
-  - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
-    ADS/zoom scaling, and automatically release/restore the cursor on the Pause
-    menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
-    without firing or aiming).
-  - **World Map (`DARNER_MENU_MOUSE=1` by default)**: drag with `LMB` (past
-    4 px threshold) or `MMB` for 1:1 cursor-anchored panning, `LMB` click =
-    `A` (select / waypoint), `MMB` click = `X`, `RMB` = `B` (back), wheel =
-    native cursor-pivot zoom in/out, `Mouse4`/`Mouse5` = `LB`/`RB` tabs.
-  - **In-game menus (`DARNER_MENU_MOUSE=1` by default)**: hover mouse to
-    select menu items, `LMB` = `A` (select), `RMB` = `B` (back), scroll wheel =
-    fast D-pad `Up` / `Down`, `Mouse4`/`Mouse5` = `LB` / `RB` tabs.
-  - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
-    (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
-    `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
-    `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
-    `Z`/`C` also drive the stand-in right stick and triggers).
-  - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
-    mouse wheel cycles sub-slot items via `RT` / `LT` (`DARNER_WHEEL_SCROLL_INVERT=1`
-    inverts wheel direction).
-  - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
-    (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
-    (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
-    (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
-  - **Tuning env vars**: `DARNER_MOUSE_SENS` (default `0.0015`),
-    `DARNER_MOUSE_INVERT_Y=1`, `DARNER_WHEEL_SENS` (default `0.008`),
-    `DARNER_WHEEL_SCROLL_INVERT=1`, `DARNER_MAP_DRAG_SENS` (default `2.5`),
-    `DARNER_MAP_DRAG_INVERT=1`, `DARNER_MENU_MOUSE=0`,
-    `DARNER_VEHICLE_AUTO_CENTER=1`, `DARNER_NATIVE_MOUSE=0`. With native
-    aiming disabled, the existing **F1 > MOUSE AND KEYBOARD** mode uses the
-    custom keys and sensitivity in `bindings.ini`.
+### Building from source
 
-**Building it yourself instead**
-
-Install [Rust](https://rustup.rs) and the
-[Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-with "Desktop development with C++", then in PowerShell:
+Install [Rust](https://rustup.rs) and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (*Desktop development with C++*), then:
 
 ```powershell
 git clone https://git.gtahub.st/TrustNo1/Darner
@@ -295,223 +102,49 @@ cd Darner
 powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
-Put the path to **your** `game_scarlett_master.exe` in the last line. The
-first start builds the layer, which takes a few minutes. Every start runs
-`cargo build` first, so after a `git pull` or a change of branch you play
-the code you have: cargo rebuilds only what changed, and with nothing
-changed it takes about a second. If the build fails, the script stops and
-does not start the previous `darner.exe`.
+Every run invokes `cargo build` first and aborts if compilation fails.
 
-**Fast and release builds**
+#### Build profiles (`fast`, `release`, `fullrelease`)
 
-The build script runs a 'fast' build unless told otherwise. It uses every
-core on your machine, and skips optimising the whole program as one unit. This
-takes roughly 3 minutes from an empty build, instead of 10-15 minutes
-for a release build. The fast build will run slightly slower than a release
-build, so any performance checks against a fast build will not be accurate.
-Run performance testing against release (or fullrelease) builds only.
+| Profile | Command | Output | When to use |
+| --- | --- | --- | --- |
+| `fast` (default) | `cargo build --locked --profile fast -p darner` | `target\fast\darner.exe` | Daily development & functional testing (~2–3 min cold; slightly slower at runtime—**do not use for FPS benchmarks**) |
+| `release` | `cargo build --release --locked -p darner` | `target\release\darner.exe` | Full LTO optimization (~10–15 min cold); use for performance testing and frame-rate reports (`-Build release`) |
+| `fullrelease` | `scripts\pgo.ps1` | `target\fullrelease\release\darner.exe` (stage 1 in `target\pgo-stage1`) | Profile-guided optimization (PGO) for public releases (>1 hour; `-Build fullrelease`) |
 
-There is a reminder for this displayed at the start of a build, to avoid
-confusion and mismatched performance tests.
+All profiles live in separate target folders and share the shader cache. (`PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` use `release`.)
 
-```
-This is not a release build: This is a fast build (target/fast), which makes
-compiling much faster, at the cost of a slight performance penalty. If you are
-testing performance, or creating a release build, generate a fully optimized
-build using the -Build release parameter (10-15 minutes).
-If this is a release for public consumption, use the 'fullrelease' build type,
-which can take over 1 hour to run
-```
+- **How `fullrelease` works:** Installs `llvm-tools` if missing, then runs two stages:
+  1. **Profile recording:** Builds an instrumented binary and runs the game (~8 min total; auto-presses `Enter`/`A` every 3 s until the world draws via `DARNER_KEYS_UNTIL=world`, then exits 300 s after world draw via `DARNER_EXIT_AFTER_WORLD_S`, customizable with `-More DARNER_EXIT_AFTER_WORLD_S=600`). Do not close the window manually or no profile is saved.
+  2. **PGO build:** Rebuilds with the recorded profile (`target\pgo-data`) and prints the path to `target\fullrelease\release\darner.exe` without launching the game.
+  - A single `hash mismatch` warning for `pgo_write_profile` is expected; if other functions warn, rerun with `-Build fullrelease -Rebuild` to wipe both stages and `target\pgo-data`. `-Rebuild` works with any `-Build` profile (not forwarded on F1 restarts).
 
-The release build optimises the whole program as one unit, on one core at
-the end, which takes 10-15 minutes.
+### Launching through Steam (Steam Input & Stadia controller)
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
-```
+Outside Steam, games do not receive Steam Overlay or Steam Input (needed for Bluetooth Stadia controllers to appear as virtual XInput pads):
 
-| Build | Command | Where it goes | Use it for |
-|---|---|---|---|
-| fast (the script's default) | `cargo build --locked --profile fast -p darner` | `target\fast\darner.exe` | playing, development, testing |
-| release | `cargo build --release --locked -p darner` | `target\release\darner.exe` | the fully optimised game, frame rates, performance reports |
-| fullrelease | `scripts\pgo.ps1` (instrument, a recorded run, then use) | `target\fullrelease\release\darner.exe` (stage 1's instrumented exe in `target\pgo-stage1`) | release with profile-guided optimisation |
-
-The builds are kept apart, so switching does not throw another away, and
-they share the shader cache. The script runs the build's command at every
-start, so it is never out of date.
-`PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` still use the release build.
-
-The fullrelease build is the release build laid out by how the game actually
-runs (profile-guided optimisation, `scripts\pgo.ps1`), and is the completely
-optimised build, for releases for public consumption. It is not needed for
-anything else: use the normal release build for performance testing, and
-the fast build for normal development.
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build fullrelease
-```
-
-Each start with it displays a reminder before building:
-
-```
-This is a fullrelease build (target/fullrelease): it generates a completely optimized
-build, laid out by how the game runs (profile-guided optimization), for releases
-for public consumption. It takes a long time: an instrumented build and a recorded
-run first, then a build that can take over 1 hour. For performance testing, use
-a release build (-Build release, 10-15 minutes); for normal development, use
-the fast build (the default, no -Build).
-```
-
-It needs `llvm-profdata` from Rust's `llvm-tools`. The script installs them
-(`rustup component add llvm-tools`) if they are missing, before it builds
-anything.
-
-It runs in two stages, one after the other, from one start:
-
-1. **Recording the profile.** The first start builds an instrumented exe (as
-   long as a release build) and plays it. It runs much slower while it
-   counts which code runs. It needs nobody at the controls: it presses Enter
-   (the pad's A) every 3 seconds until the world is first drawn, which passes
-   the start screens and continues your save, and then stops pressing
-   (`DARNER_KEYS_UNTIL=world`; keys of your own with `-More DARNER_KEYS=...`
-   replace these). Leave the window open: the game closes by itself 300
-   seconds after the world is first drawn, and writes the profile
-   (`-More DARNER_EXIT_AFTER_WORLD_S=600` for a longer run). Playing in the
-   world meanwhile, instead of standing still, widens the profile. The
-   timer starts in the world, not at the start: loading takes a few minutes
-   longer with this build, so the whole run is about 8 minutes. The console
-   counts down in red (`scheduled exit in 270 s`, every 30 seconds, then each
-   of the last 10), and says at the end whether the profile was recorded.
-   Closing the window yourself records nothing: the script stops there, and
-   the next start is this stage again.
-2. **Building with it.** When the profile is recorded, the script goes
-   straight on to build the optimised exe from it, which can take over 1 hour
-   (most of it on one core). It does not start the game: it displays where
-   the exe is and a command to test it, for example:
-
-   ```
-   fullrelease done (stage 2 took N min). The game was not started.
-   The optimised exe: C:\Darner\target\fullrelease\release\darner.exe
-   To test it, run this in PowerShell:
-     & 'C:\Darner\target\fullrelease\release\darner.exe' play 'D:\Games\MyDump\game_scarlett_master.exe'
-   ```
-
-   A start that finds the profile already recorded (stage 2 stopped part
-   way, say) goes straight to this stage. Later starts rebuild only after a
-   change, but any change in the code costs that build again.
-
-Before stage 2 the script displays a warning about this: if the build prints
-warnings like
-
-```
-warning: darner_gpu.450927a4375bea24-cgu.0: function control flow change detected (hash mismatch) _RNvMs14_NtCs5VtuJltvCRY_10darner_gpu4hostNtB6_5Meter5frame Hash = 236715437904150063 up to 3497485 count discarded
-```
-
-the code changed on disk since stage 1 recorded the profile, and those
-functions are built without it. One such warning, for `pgo_write_profile`, is
-expected: that function exists only to write the profile in stage 1, so it
-always differs. For any other, start it again with `-Rebuild`
-(`-Build fullrelease -Rebuild`): that deletes both stages' folders and the
-profile (`target\pgo-data`), and starts again from stage 1. The fullrelease build has its own folder
-(`target\pgo-stage1` and `target\fullrelease`, one per stage), so it never
-replaces the release build or is replaced by it. `-Rebuild` deletes both
-folders and the profile.
-
-`-Rebuild` works with every build: it deletes that build's `darner.exe` and
-`darner.pdb` before building (with fullrelease, the profile too). Restarts
-from the F1 menu do not pass it on.
-
-**Starting it through Steam (controller support)**
-
-A game started outside Steam gets neither Steam's overlay nor Steam Input,
-which is what a Stadia controller needs (over Bluetooth it is a generic HID
-pad, not XInput, and Steam Input is what turns it into the virtual Xbox pad the
-title reads). Steam starts `darner.exe` itself:
-
-1. Steam, **Games → Add a Non-Steam Game → Browse** → your `darner.exe`
-   (`target\fast\darner.exe` or `target\release\darner.exe` after a build,
-   or the release's), then
-   **Add Selected Programs**. Rename it if you like (right-click, Properties).
-
-2. Right-click it, **Properties → Launch Options**, and put `play` and the path
-   of **your own** `game_scarlett_master.exe` there:
-
+1. In Steam: **Games → Add a Non-Steam Game → Browse** → select `darner.exe` (`target\fast\darner.exe`, `target\release\darner.exe`, or the release exe).
+2. **Properties → Launch Options:**
    ```
    play "D:\Games\MyDump\game_scarlett_master.exe"
    ```
+   Append switches with `--set NAME=VALUE` (e.g. `--set DARNER_AMBIENT=0.8`). No launch options are needed if `darner.exe` sits beside `game_scarlett_master.exe`.
+3. **Steam → Settings → Controller:** Enable **Steam Input for Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support** (pair Stadia with **Stadia + Y**). Choose a gamepad template in the game's Steam controller settings.
+   - Make sure **F1 > MOUSE AND KEYBOARD** (`DARNER_MNK=1`) is **OFF** when using a controller (when on, it disables the pad reader). Use `--set DARNER_GAMEPAD_LOG=1` to diagnose slot detection in `%LOCALAPPDATA%\darner\logs`.
+   - Script-launched sessions save F1 settings to `darner-settings.txt` in the repo folder; standalone `darner.exe` saves to `%LOCALAPPDATA%\darner\darner-settings.txt`.
 
-   Switches go after it as `--set NAME=VALUE`, e.g.
-   `play "D:\Games\MyDump\game_scarlett_master.exe" --set DARNER_AMBIENT=0.8`.
-   A `darner.exe` beside `game_scarlett_master.exe` needs no launch options.
-
-3. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
-   Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
-   (a Stadia controller is a generic pad, so that second one is what makes
-   Steam Input answer for it). Start the game from Steam and, in its controller
-   settings, pick a gamepad template.
-
-   The game has to be started from Steam for this: Steam Input only reaches a
-   game Steam itself started. Pair the controller first (Stadia: hold
-   **Stadia** + **Y** until the light flashes; Windows, Settings, Bluetooth),
-   and check under Settings → Controller that Steam lists it.
-
-   If nothing answers in the game, start it once with
-   `... --set DARNER_GAMEPAD_LOG=1`: the log
-   (`%LOCALAPPDATA%\darner\logs`, the file the console names on its `Log:`
-   line) then says, per pad slot, which XInput path answered and what the pad
-   sent, or that no pad answered it at all.
-
-   **F1's MOUSE AND KEYBOARD (`DARNER_MNK=1`) turns the pad reader off
-   altogether** — the mouse and the keyboard stand in for the pad instead, and
-   then neither the Stadia controller nor Steam Input's virtual pad is read.
-   For a controller, switch MOUSE AND KEYBOARD off in F1 (the console line
-   `mouse/keyboard on: ...` at the start says when it is on).
-
-- The whole chain is what Steam started (its PowerShell, the script,
-  `darner.exe`, the title), so Steam counts the game as running and keeps its
-  overlay and Steam Input on it until the game window closes.
-- The F1 menu's saved settings stay where the script keeps them
-  (`darner-settings.txt` in this folder), because this runs the same script.
-- **Release download instead:** if `darner.exe` sits in your dump's folder, add
-  *that* to Steam with no launch options — started with no arguments it plays
-  the title beside it. Its switches are the built-in launcher's own, though,
-  and its F1 menu saves to `%LOCALAPPDATA%\darner\darner-settings.txt`.
-
-Options, requirements in full and the details are under
-[How to run it](#how-to-run-it).
-
-Darner began as a fork of VIctory and is tuned for
-**NVIDIA RTX** cards.
+Full requirements and launcher flags are in [How to run it](#how-to-run-it). Darner began as a fork of VIctory and is tuned for **NVIDIA RTX** GPUs.
 
 ## The F1 menu: every setting explained
 
-Press **F1** while playing to open the settings menu. Use the arrow keys and
-Enter, or the mouse. **Left and right** change the highlighted setting. On the
-PAGE row they turn the page. The three lines at the bottom of the menu say what
-the highlighted row does.
+Press **F1** in-game to open the settings overlay (arrow keys + `Enter`, or mouse). **Left/Right** adjusts the highlighted value or turns pages on the `PAGE` row; the three footer lines explain each option.
 
-- **Changes are saved as you make them** to
-  `%LOCALAPPDATA%\darner\darner-settings.txt` (or `DARNER_HOME`).
-- **Most settings apply at the next start.** Use **SAVE AND RESTART NOW** to
-  apply them right away. The ones marked *live* below change at once.
-- **A value in amber** is one you changed from the default.
-- This guide is for **v2026.11.30.04 and later**. That version split the menu
-  into pages and added PRESETS and the STATS PANEL page. Older releases have
-  most of the same rows in one long list.
+- **Auto-saved:** Changes write immediately to `%LOCALAPPDATA%\darner\darner-settings.txt` (or `DARNER_HOME`).
+- **When changes apply:** Most settings take effect on restart (**SAVE AND RESTART NOW**); options marked *live* apply immediately.
+- **Modified indicator:** Amber values differ from defaults (which **RESET ALL TO PLAY DEFAULTS** restores).
+- **Menu layout:** Applies to **v2026.11.30.04+** (paginated menu with presets and the Stats Panel page).
 
-**Default** is what a fresh install starts with, and what RESET ALL TO PLAY DEFAULTS
-brings back. A preset changes the rows it sets.
-
-How to read the **Performance** column:
-
-- **Faster** or **slower** is the effect on frame rate.
-- **GPU** means the setting changes work done by the graphics card.
-- **CPU** means it changes work done by the processor.
-- **RAM** and **VRAM** mean it changes memory use.
-
-To see what holds back *your* frame rate, turn on **WHAT LIMITS FPS (F2)**. It
-names the bottleneck (the card, the CPU, or shaders still being built) and
-suggests what to change.
+In the **Performance** column: **Faster/slower** = frame rate impact; **GPU / CPU / RAM / VRAM** = affected subsystem. Enable **WHAT LIMITS FPS (F2)** to identify your current bottleneck (GPU, CPU, or shader compilation).
 
 ### On every page
 
@@ -686,59 +319,42 @@ only to test a problem, and change it back if nothing improves.
 
 ### Quick advice
 
-- **Slow?** Turn on WHAT LIMITS FPS (F2) first.
-  - If it says **the card (GPU)**: turn RAY TRACING off, then lower RESOLUTION or use DLSS QUALITY/PERFORMANCE, then try SERIES S.
-  - If it says **the CPU**: SERIES S helps the most. Resolution and DLSS help little, and frame generation smooths the motion without speeding up the game.
-- **Stutters in the first minutes of a new version**: TOOLS > PRELOAD SHADERS.
-- **Stutters or crashes with an 8 GB card**: use SERIES S, keep RAY TRACING off, and set VIDEO MEMORY LIMIT a little under your card's size.
-- **Too dark**: raise LIGHT ESTIMATE to 1, or use GRAY SHADOW LIFT.
-- **Odd colors in reflections**: turn REFLECTION ESTIMATE off.
-- **Picture broken after an update**: TOOLS > CLEAR SHADER CACHE, then RESET ALL TO PLAY DEFAULTS if it is still broken.
+- **Low FPS:** Turn on **WHAT LIMITS FPS (F2)** first:
+  - **GPU-bound:** Disable `RAY TRACING`, lower `RESOLUTION` or switch DLSS to `QUALITY`/`PERFORMANCE`, then try `SERIES S`.
+  - **CPU-bound:** `SERIES S` helps most; resolution/DLSS have minimal effect, and frame generation smooths motion without increasing native FPS.
+- **Early-session stutter after an update:** Run **TOOLS > PRELOAD SHADERS**.
+- **8 GB VRAM stutter or crashes:** Use `SERIES S`, keep `RAY TRACING` off, and set `VIDEO MEMORY LIMIT` slightly below your GPU's VRAM.
+- **Too dark:** Raise `LIGHT ESTIMATE` to `1` or adjust `GRAY SHADOW LIFT`.
+- **Glitchy reflection colors:** Disable `REFLECTION ESTIMATE`.
+- **Broken visuals after an update:** Run **TOOLS > CLEAR SHADER CACHE**, then **RESET ALL TO PLAY DEFAULTS** if needed.
 
 ## Turning screen effects off
 
-**F1 > EFFECTS** (the SCREEN EFFECTS page) has a row for each: set it to OFF, then SAVE AND RESTART NOW.
-Behind the rows are these switches, all off by default (ported from VIda):
+Set any row under **F1 > SCREEN EFFECTS** to `OFF`, then click **SAVE AND RESTART NOW**. Underlying switches (all off by default, ported from VIda):
 
-| Switch | What it removes |
+| Switch | Effect removed |
 | --- | --- |
-| `DARNER_NO_VIGNETTE=1` | The picture's own vignette |
-| `DARNER_NO_SCREEN_GRADIENT=1` | The dark edges: the top, bottom and sides darkened, most at night |
-| `DARNER_NO_SCREEN_OVERLAY=1` | The whole-screen texture blended over the picture (an experiment in VIda against a dark band at the top) |
-| `DARNER_NO_AIM_VIGNETTE=1` | The darker vignette when aiming or moving fast. The exposure metering then stays as it is in those moments |
+| `DARNER_NO_VIGNETTE=1` | Base picture vignette |
+| `DARNER_NO_SCREEN_GRADIENT=1` | Darkened top/bottom/side screen edges (strongest at night) |
+| `DARNER_NO_SCREEN_OVERLAY=1` | Full-screen blended overlay texture (VIda experiment for top dark band) |
+| `DARNER_NO_AIM_VIGNETTE=1` | Darker aim/high-speed vignette (keeps exposure metering unchanged) |
 | `DARNER_NO_LENS_FLARE=1` | Lens flare |
 | `DARNER_NO_DOF=1` | Depth of field |
 
-The first three and `DARNER_NO_DOF` change shaders, which are then translated again, once.
-`DARNER_NO_AIM_VIGNETTE` and `DARNER_NO_LENS_FLARE` patch the 1.0.2.1 executable; another build
-is left alone, and said so.
+`DARNER_NO_VIGNETTE`, `DARNER_NO_SCREEN_GRADIENT`, `DARNER_NO_SCREEN_OVERLAY`, and `DARNER_NO_DOF` trigger a one-time shader retranslation. `DARNER_NO_AIM_VIGNETTE` and `DARNER_NO_LENS_FLARE` patch the `1.0.2.1` executable (other builds are skipped with a log notice).
 
-`darner.exe play --set DARNER_NO_VIGNETTE=1 --set DARNER_NO_SCREEN_GRADIENT=1`, or the same
-`NAME=1` lines in `darner-settings.txt`.
+CLI example: `darner.exe play --set DARNER_NO_VIGNETTE=1 --set DARNER_NO_SCREEN_GRADIENT=1` (or add `NAME=1` lines to `darner-settings.txt`).
 
 ## Every DARNER_ setting
 
-Everything the F1 menu changes, and much more, is a setting named `DARNER_...`. This
-list has all of them, grouped like the F1 pages. **The defaults are the tested ones**: most
-players never need to change anything here, and the F1 menu covers the settings worth
-changing. Use these to try a fix someone suggested, or to test a problem.
+All F1 options and internal switches are backed by `DARNER_*` variables. **Defaults are already tuned**—most users only need the F1 menu.
 
-**How to change one:**
+**How to configure a setting:**
+- Add `DARNER_NAME=value` to `%LOCALAPPDATA%\darner\darner-settings.txt` (remove the line to restore default), or
+- Pass `--set DARNER_NAME=value` to `darner.exe` (repeatable).
+- Existing Windows environment variables override both. Restart the game after changing settings.
 
-- Add a line `DARNER_NAME=value` to `%LOCALAPPDATA%\darner\darner-settings.txt` (the file
-  the F1 menu saves to; create it if it isn't there). Remove the line to go back to the default.
-- Or start the game with `darner.exe --set DARNER_NAME=value` (repeat `--set` for more).
-- A setting already set in Windows' environment variables wins over both.
-- Settings are read when the game starts: restart after changing one.
-
-**Default** is what `darner.exe` starts with when you change nothing. *Not set* means the
-setting is off unless you add it. The **Performance** column uses the same words as the F1
-guide: **faster** or **slower** frame rate, and **GPU**, **CPU**, **RAM** or **VRAM** for what
-it changes. *Not measured* means nobody has measured it yet.
-
-Settings marked *Advanced* are tuned already: change one only to test a problem, and change
-it back if nothing improves. Each group ends with the settings that only add logging or are
-for tests; they don't change how the game plays.
+*Not set* means disabled unless specified; *Not measured* means no A/B benchmark exists yet. *Advanced* options are tuned by default—only adjust them for troubleshooting. Logging/test-only variables appear at the end of each group.
 
 <details><summary><b>Picture and upscaling</b> (27 settings)</summary>
 
@@ -1930,66 +1546,23 @@ For logs and tests:
 
 ## Built from many projects, and from running every one of them
 
-This repository did not come from one place, and the base it stands on today
-is the end of a long comparison, not the start of the work.
-We built, ran and measured many projects on the same NVIDIA PC: Leonida,
-Marvisak's VIctory,
-fxceless's fork,
-the 7900 XTX fork,
-Belobug's,
-DexNom's,
-CGBJ's cool_fox, Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
-[foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
-stopped it on an RTX card, fixed or worked around it, measured the result, and
-carried what we learned to the next. Every pull request sent here was built
-and run on the same card before it was merged. No single project got here
-alone, and choosing the base that runs best was only one result of that work.
+This codebase is the result of benchmarking and comparing multiple forks on the same NVIDIA RTX test system—including Leonida, Marvisak's VIctory, fxceless's fork, the 7900 XTX fork, Belobug's, DexNom's, CGBJ's cool_fox, Kelvaroq's, Neptune, xcl, and [foxhound](https://github.com/readmet3xt-lab/foxhound). Every pull request merged here was built and tested on the same hardware before landing.
 
 ### What this fork brings
 
-Not one fix but a long line of them: 22 releases between 2026-11-26 and
-2026-11-30, 801 merged pull requests, hundreds of measured runs on the same
-RTX PC, and each fault chased towards its cause before the next build. The
-headlines first. Every group below opens with a click.
+Across 22 releases (2026-11-26 to 2026-11-30) and 801 merged pull requests, key highlights include:
 
-- **One file to play.** Put `darner.exe` beside `game_scarlett_master.exe`
-  and double-click it. Nothing to build, nothing written into the game
-  folder: settings, saves, caches and logs live under `%LOCALAPPDATA%\darner`.
-- **DLSS and frame generation.** DLSS upscaling with its model and mode to
-  choose, and DLSS frame generation from 2x to 6x on RTX 50 (2x on RTX 40),
-  changed while playing. RTX 20 and 30 cards and cards without DLSS get AMD
-  FSR 3 frame generation (2x).
-- **Hardware ray tracing (DXR).** The game's ray-traced shadows and lighting
-  traced on the card's RT cores with DXR 1.1: all 14 of its ray-query shaders.
-  Off by default and still slow: about 9-10 fps at native 1440p on an RTX 5070,
-  against 17-18 with it off.
-- **The F1 menu and the F3 stats panel.** Every setting in one menu, saved as
-  you change it, and a panel with fps, frame time, GPU time, draws, RAM and
-  VRAM. See [the F1 guide](#the-f1-menu-every-setting-explained) and
-  [every DARNER_ setting](#every-darner_-setting).
-- **Mouse and keyboard**, with key bindings in F1, and **PS4, PS5, Stadia and
-  no-name USB pads** beside Xbox ones.
-- **Save sharing.** F1 > EXPORT SAVE writes your save as one zip, IMPORT SAVE
-  puts someone else's in place. Your own settings are never exported.
-- **Faster frames, measured.** On the recorded test route at native 1440p
-  (RTX 5070, Series X mode): 15.7 to 17.5-18.4 fps in v2026.11.30.01, with the
-  lowest frames at 13-16 fps instead of 9. Ray tracing went from 9-14 fps to
-  25+ in play (with DLSS) in v2026.11.29.01.
-- **Shaders preloaded, caches kept.** PRELOAD SHADERS builds what the game uses
-  before it starts (1,853 pipelines in 125 s in the last test), and an update
-  deletes only the cache files it can no longer read.
-- **It starts on more PCs.** Windows 10, ultrawide, 16:10 and 1080p-tall
-  monitors, two-GPU PCs, game folders with their own `D3D12` folder: each start-up
-  crash reported was traced and fixed.
-- **801 pull requests from the community, each built and run before it was
-  merged**, and merged with its original commits so every contributor keeps
-  the credit.
+- **Single-executable launch:** Drop `darner.exe` next to `game_scarlett_master.exe` and double-click—settings, saves, caches, and logs stay in `%LOCALAPPDATA%\darner`.
+- **DLSS & frame generation:** DLSS Super Resolution (with selectable modes/models), 2x–6x DLSS Frame Generation on RTX 40/50 (switchable live), and 2x AMD FSR 3 Frame Generation on RTX 20/30 and non-DLSS GPUs.
+- **Hardware ray tracing (DXR 1.1):** All 14 ray-query shaders run on RT cores (`OFF` by default; ~9–10 FPS at native 1440p on RTX 5070 vs. ~17–18 FPS with RT off).
+- **F1 settings menu & F3 stats panel:** Live-saved settings overlay plus real-time FPS, frame time, GPU time, draw counts, and RAM/VRAM telemetry (see [the F1 guide](#the-f1-menu-every-setting-explained) and [every DARNER_ setting](#every-darner_-setting)).
+- **Input & save sharing:** Native mouse/keyboard with in-game key binding, DualSense/DS4/Stadia/generic HID pad support, and `EXPORT SAVE` / `IMPORT SAVE` zipping (excluding personal settings).
+- **Measured performance gains:** Native 1440p test route on RTX 5070 (Series X) improved from 15.7 FPS to 17.5–18.4 FPS (1% lows 13–16 FPS vs. 9 FPS) in v2026.11.30.01; software RT with DLSS improved from 9–14 FPS to 25+ FPS in v2026.11.29.01.
+- **Preloaded shaders & incremental cache cleanup:** `PRELOAD SHADERS` compiles 1,853 pipelines in ~125 s, and updates only purge incompatible cache files.
+- **Broadened startup compatibility:** Fixes for Windows 10 (Agility SDK prompt), ultrawide/16:10/1080p monitors, multi-GPU systems, and existing `D3D12` folders.
+- **801 community PRs merged with full commit history preserved.**
 
-Still open, as the release notes say: 30 fps at native 1440p is not reached
-yet (16-18 fps on the test route), 8 GB cards can still run out of video
-memory, and with frame generation on some PCs see "a host command list did not
-close" after 4-20 minutes.
+**Known open issues:** 30 FPS at native 1440p is not yet reached on the test route (16–18 FPS), 8 GB GPUs can still hit VRAM limits, and some systems with frame generation enabled hit `"a host command list did not close"` after 4–20 minutes.
 
 <details>
 <summary><b>Rendering and picture fixes</b></summary>
@@ -2325,202 +1898,112 @@ need it.
 
 ### The base since 2026-11-26: foxhound
 
-On 2026-11-26 this fork moved onto
-[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
-(`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
-twice the frame rate of what this fork had, at a higher resolution, so its
-tree is now this one's, with its history kept, and this fork's own additions
-are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-nvidia.md](docs/README-nvidia.md); its measurements are in
-[docs/findings.md](docs/findings.md).
+On 2026-11-26 this fork rebased onto [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (`02fc18a`, GPL-3.0-or-later), which ran the opening rooms at nearly double the previous frame rate at higher resolution on the same RTX test system. Foxhound's own README is preserved at [docs/README-nvidia.md](docs/README-nvidia.md), and its benchmarks are in [docs/findings.md](docs/findings.md).
 
-What foxhound brings:
+Core capabilities from foxhound:
+- Series X profile at native `2560x1440`;
+- Runtime-loaded NVIDIA Streamline (DLSS Super Resolution and Frame Generation, no NVIDIA SDK needed to compile);
+- Screen-space indirect lighting and reflection estimates in place of ray tracing, plus reduced scene-cut stalls.
 
-- the Series X profile at a native 2560x1440;
-- DLSS Super Resolution and DLSS Frame Generation through NVIDIA Streamline,
-  loaded when the game runs (nothing of NVIDIA's is needed to build);
-- an estimate of indirect light and of reflections in place of the title's ray
-  tracing, and fewer stalls at scene cuts.
-
-What this fork has on top of it is under
-[What this fork brings](#what-this-fork-brings) above.
+Additions on top of foxhound are listed under [What this fork brings](#what-this-fork-brings).
 
 ## Where it stands
 
-Tested on one PC: Windows 11, Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX 5070
-12 GB**; the title's Xbox Series build, Series X profile, 2560x1440
-output, DLSS Quality. Frame rates are the layer's own count, in the opening
-rooms.
+Baseline measurements on one test PC (Windows 11, Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX 5070 12 GB**, Xbox Series build, Series X profile, `2560x1440`, DLSS Quality, opening rooms):
 
-| | |
-|---|---|
-| Opening rooms | mostly 26-30 frames a second rendered (33-38 ms a frame) |
-| Frame generation | 2x to 6x on top of that: by Streamline's own count, exactly 2, 4 and 6 frames shown for each one rendered |
-| Device losses, crashes | none in the measured runs |
-| Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
+| Metric | Observed result |
+| --- | --- |
+| Opening rooms (native rendered) | 26–30 FPS (33–38 ms/frame) |
+| Frame generation | 2x–6x via Streamline (exact 2, 4, or 6 shown frames per rendered frame) |
+| Device losses / crashes | None in measured runs |
+| Previous base (Series S, 720p→1080p DLSS) | 15–17 FPS in the same rooms |
 
-foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
+See [docs/README-nvidia.md](docs/README-nvidia.md) for foxhound's RTX 4070 SUPER numbers.
 
-What is known to be wrong:
-
-- **No ray tracing.** The title's own is off (`DARNER_BVH_BUILDER=1`, or the
-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
-  base). An estimate stands in for indirect light and reflections.
-- **Frame generation needs room in the card's memory.** The layer fills the
-  card with textures up to its budget; with frame generation on from the start
-  the launcher holds a fifth of the budget back (a little less while it is only
-  ready), so a few more textures can come late. Switched on from the menu on a
-  full 12 GB card it can still say that memory is past the budget; it then
-  runs, perhaps unevenly.
-- **Frames are only generated while the game's window has the focus**, and
-  about a second passes after a change before they come.
-- **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
-- "SAVE AND RESTART NOW" can leave the old game's process behind without a
-  window; it goes when the PC restarts.
-- What foxhound lists as wrong (the heat-haze pass left out, hitches in
-  cutscenes) applies here too.
+Known limitations:
+- **Ray tracing:** Off by default (`DARNER_BVH_BUILDER=1` or **F1 > RAY TRACING** enables it, with high GPU cost and visual artifacts on this base); indirect light/reflection estimates run instead.
+- **Frame generation VRAM headroom:** Texture streaming targets the VRAM budget; starting with FG enabled reserves headroom (~20%), whereas toggling FG on live on a full 12 GB card can exceed budget and cause uneven pacing.
+- **Focus requirement:** Frame generation only outputs generated frames when the game window is focused (~1 s ramp-up after focus change).
+- **First-run compilation:** A fresh build stutters while compiling pipelines unless preloaded.
+- **Restart residue:** **SAVE AND RESTART NOW** can occasionally leave the previous process running headlessly until reboot.
+- **Inherited foxhound caveats:** Heat-haze pass disabled and minor cutscene hitches still apply.
 
 ## How to run it
 
-You need Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an
-SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for frame
-generation, with hardware-accelerated GPU scheduling on; more than 2x needs an
-RTX 50), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
-Build Tools with "Desktop development with C++", and **your own dump** of the
-title's Xbox Series build (the folder with
-`game_scarlett_master.exe`).
-
-The translated shaders need a D3D12 runtime and GPU driver that support Shader
-Model 6.6 with directly indexed descriptor heaps. Parts of the world drawn with
-mesh shaders also require GPU support (`D3D12_OPTIONS7`). GeForce RTX 20 series
-and later have this feature. GeForce GTX 10 series cards lack it even with the
-Agility SDK installed.
+**Prerequisites:**
+- Windows 10 or 11 (x64), AVX2 CPU, 32+ GB RAM, SSD
+- NVIDIA GeForce RTX GPU with recent driver (RTX 40+ for native DLSS FG with HAGS enabled; RTX 50 for >2x)
+- D3D12 runtime + driver supporting Shader Model 6.6 with directly indexed descriptor heaps and mesh shaders (`D3D12_OPTIONS7`; RTX 20+ supported, GTX 10 series unsupported even with Agility SDK)
+- [Rust](https://rustup.rs) (pinned toolchain) and Visual Studio Build Tools (*Desktop development with C++*)
+- **Your own legal dump** containing `game_scarlett_master.exe`
 
 ```powershell
 git clone https://git.gtahub.st/TrustNo1/Darner
 cd Darner
-copy darner.example.toml darner.toml      # then set game_dir to your dump's folder, outside this one
-.\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
-.\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
+copy darner.example.toml darner.toml      # set game_dir to your dump folder outside the repo
+.\Get-NVIDIA-DLSS.cmd                        # one-time: NVIDIA DLSS/FG (~70 MB) into nvidia-sdk\
+.\Get-D3D12.cmd                              # Windows 10 only: D3D12 Agility SDK (~22 MB)
 scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
-The first start builds the layer (a few minutes): the fast build, unless you
-add `-Build release` or `-Build fullrelease` (see *Fast and release builds*
-near the top). Every start runs `cargo build` first, which rebuilds only
-what changed.
-`Get-D3D12.cmd` puts its runtime beside the release build; for the fast one
-the script fetches it itself when Windows needs it. `Get-NVIDIA-DLSS.cmd` gets
-NVIDIA's files from
-[NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into
-`nvidia-sdk\` (git-ignored). They are NVIDIA's, under NVIDIA's licences, which
-are saved beside them; this repository does not carry them and may not. Nothing
-is downloaded unless you run that file; `DARNER_STREAMLINE_DIR` names another
-folder if you have the Streamline SDK already.
+`Get-NVIDIA-DLSS.cmd` downloads Streamline from [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into `nvidia-sdk\` (git-ignored, governed by NVIDIA's licenses; use `DARNER_STREAMLINE_DIR` to point to an existing SDK). `Get-D3D12.cmd` places the runtime beside the `release` binary (the `fast` launcher fetches it automatically on Windows 10 when needed).
 
-`scripts\build-darner.ps1` is the launcher for a build of your own; its options:
+`scripts\build-darner.ps1` flags:
 
-| Option | What |
-|---|---|
-| *(none)* | the fast build (`target\fast`), Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
-| `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
-| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
-| `-Fps 60` | a frame rate cap (30 is the title's own) |
-| `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
-| `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
-| `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `DARNER_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
-| `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
-| `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\darner\splash`) / the preload's progress in the console only |
-| `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-Build release` | the fully optimised build in `target\release` (10-15 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
-| `-Build fullrelease` | the release build with profile-guided optimisation, in `target\fullrelease`: records a profile with an instrumented build, then builds with it (over 1 hour) and shows the exe and a command to test it, without starting the game; see *Fast and release builds*) |
-| `-Rebuild` | delete the build's `darner.exe` and `darner.pdb` before building; with `-Build fullrelease`, also the recorded profile, so stage 1 runs again (needed after "hash mismatch" warnings) |
-| `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
+| Option | Behavior |
+| --- | --- |
+| *(none)* | `fast` build (`target\fast`), Series X, `2560x1440`, DLSS Quality, uncapped FPS, FG ready-off |
+| `-FrameGen`, `-FrameGenX 4` | Enable frame generation from launch (2–6x) |
+| `-Dlss off` / `dlaa` / `balanced` / `performance` | Use built-in upscaler or change DLSS mode |
+| `-Fps 60` | Cap frame rate (`30` matches console) |
+| `-SeriesS` | Series S profile (`1280x720` internal, lighter) |
+| `-Res 1080to1440` / `4k` | Render 1080p upscaled to 1440p, or stock `3840x2160` |
+| `-FrameGenReady` | Initialize FG swap chain at launch so F1 can toggle it live (slight FPS cost) |
+| `-FgType auto` / `dlss` / `fsr` | Choose FG backend (`DARNER_FIDELITYFX_DIR` or `amd-sdk\FidelityFX\bin` for FSR) |
+| `-Preload` | Precompile shaders and known pipelines before launch (shows progress over splash; `Esc`/Skip launches immediately) |
+| `-Splash <file or URL>` / `-NoPreloadWindow` | Custom preload background (URL cached in `%LOCALAPPDATA%\darner\splash`) / console-only progress |
+| `-Build diag` | Diagnostics build (captures, timelines, F3 timing breakdown) |
+| `-Build release` | Full LTO build (`target\release`, 10–15 min; use for benchmarks) |
+| `-Build fullrelease` | PGO build (`target\fullrelease`, >1 hr; records profile then builds without launching) |
+| `-Rebuild` | Delete `darner.exe`/`darner.pdb` before building (also clears PGO profile with `fullrelease`) |
+| `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | Pass or override `DARNER_*` variables |
 
-The script reads F1 settings from `darner-settings.txt` in `DARNER_HOME`
-when set, or in the repository folder by default. Rename that file to restore
-the script defaults. To switch to full screen, start the game and run
-`.\scripts\fullscreen.ps1` in another window. Alt+Enter toggles borderless
-full screen; exclusive full screen isn't used. The launcher prints its
-log path at startup. Run `darner.exe config` to see the active save directory.
+F1 settings read from `DARNER_HOME\darner-settings.txt` (or the repo folder by default; rename to reset). Run `.\scripts\fullscreen.ps1` or press `Alt+Enter` for borderless fullscreen. Use `darner.exe config` to inspect active paths.
 
-`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `darner.exe play`
-that checks the PC first (commit room, a game process left behind, fast and slow
-cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
-run's log into frame rate, stalls and memory numbers, so settings can be compared.
-See [docs/rig-launcher.md](docs/rig-launcher.md).
-
-If the menu works but loading a scene closes the game, see the
-[Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
-to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
+`Play-MyRig.cmd` (`scripts\play-rig.ps1`) runs pre-flight system checks (commit headroom, stale processes, core topology, VRAM) and `-Summary` parses play logs for A/B comparisons; see [docs/rig-launcher.md](docs/rig-launcher.md). For scene-load crashes on 32 GB RAM or 8 GB VRAM systems, see [docs/windows-memory.md](docs/windows-memory.md).
 
 ## How it works, and the findings
 
-- [docs/README-nvidia.md](docs/README-nvidia.md): foxhound's own README
-  (set-up by hand, warming up, its switches).
-- [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
-  to do about them.
-- [docs/architecture.md](docs/architecture.md): the layer's parts.
-- [docs/findings.md](docs/findings.md): measurements behind the choices.
-- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
-- [docs/ab-testing.md](docs/ab-testing.md): how to A/B a change and measure a
-  frame-rate difference in a way others can repeat.
-- [docs/unified-memory-classes.md](docs/unified-memory-classes.md): copy-back
-  by memory class (opt-in switches that skip copying back what the title does
-  not read).
-- [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
-  runs under Proton (experimental).
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
-  and the light estimate.
-- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
-  repository.
-- [docs/crash-addresses.md](docs/crash-addresses.md): the stops seen most often,
-  by their address in `crashes.log`, with what is known of each.
-- [docs/simd.md](docs/simd.md): the shared SIMD kernels, their `DARNER_SIMD*`
-  switches, and what is and is not vectorised.
+- [docs/README-nvidia.md](docs/README-nvidia.md): foxhound README (manual setup, warm-up, switches)
+- [docs/troubleshooting.md](docs/troubleshooting.md): common errors and fixes
+- [docs/architecture.md](docs/architecture.md): system architecture
+- [docs/findings.md](docs/findings.md): benchmark measurements and analysis
+- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation details
+- [docs/ab-testing.md](docs/ab-testing.md): reproducible A/B testing guide
+- [docs/unified-memory-classes.md](docs/unified-memory-classes.md): copy-back by memory class
+- [docs/linux-proton.md](docs/linux-proton.md): Linux build & experimental Proton notes
+- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): title ray tracing & light estimation
+- [docs/asset-policy.md](docs/asset-policy.md): repository asset policy
+- [docs/crash-addresses.md](docs/crash-addresses.md): frequent crash RVAs in `crashes.log`
+- [docs/simd.md](docs/simd.md): shared SIMD kernels and `DARNER_SIMD*` switches
 
 ## Credits
 
-A tree of other people's work with a little on top; the history is kept.
+Built atop the work of many contributors with full history preserved:
 
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
-- **VIctory** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **fxceless/victory-fork**,
-  **avatarmanz/VIctory-7900XTX**,
-  **codec-d/cool_fox**,
-  **DexNom/VIctory**,
-  **Belobug/VIctory-Belobug-AMD**
-  and the others foxhound's README names.
-- Everyone who sent pull requests to this project: they are named in
-  [CREDITS.md](CREDITS.md).
-- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves:
-  [DueTonight](https://github.com/DueTonight) and
-  [mikan123pro](https://github.com/mikan123pro).
-- Third-party work inside the source, each credited in the file that uses it:
-  - **FFmpeg** (LGPL-2.1-or-later): the XMA frame decoder follows `wmaprodec.c`, and its
-    tables are converted from `wmaprodata.h` (`crates/darner-formats/src/xma.rs`,
-    `xma/tables.rs`).
-  - **Mesa** (MIT; opcode names Copyright (c) 2018 Valve Corporation) and **AMD addrlib**
-    (MIT): GFX10 opcode names and texture address layouts
-    (`crates/darner-shader/src/gfx10/opcodes.rs`, `crates/darner-formats/src/texture.rs`).
-  - **Xbox2Windows** (MIT): BC2 format constants
-    (`crates/darner-formats/src/bcpack_bc2_tables.rs`).
-  - **XCL** (github.com/ivall/xcl, GPL-2.0-only): the decoder and emulation of
-    console-only CPU instructions (`crates/darner-loader/src/console_insn.rs`,
-    `console_insn_decode.rs`). GPL-2.0-only code does not combine with this project's
-    GPL-3.0-or-later licence: this part is to be replaced with code written from the
-    CPU maker's manuals, or removed.
-- NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
-  from a folder you supply.
-- Much of this fork's code was written with
-  [Claude Code](https://claude.com/claude-code).
+- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** (readmet3xt-lab): base since 2026-11-26
+- **VIctory** (Marvisak & contributors): loader, runtime services, D3D12 backend, shader recompiler
+- **fxceless/victory-fork**, **avatarmanz/VIctory-7900XTX**, **codec-d/cool_fox**, **DexNom/VIctory**, **Belobug/VIctory-Belobug-AMD**, and others credited in foxhound's README
+- Community PR contributors listed in [CREDITS.md](CREDITS.md)
+- Save-sharing testers: [DueTonight](https://github.com/DueTonight) and [mikan123pro](https://github.com/mikan123pro)
+- Third-party components in-tree (credited in source):
+  - **FFmpeg** (LGPL-2.1-or-later): XMA decoder/tables (`crates/darner-formats/src/xma.rs`, `xma/tables.rs`)
+  - **Mesa** (MIT; Copyright (c) 2018 Valve Corporation) & **AMD addrlib** (MIT): GFX10 opcodes & texture layouts (`crates/darner-shader/src/gfx10/opcodes.rs`, `crates/darner-formats/src/texture.rs`)
+  - **Xbox2Windows** (MIT): BC2 format constants (`crates/darner-formats/src/bcpack_bc2_tables.rs`)
+  - **XCL** (github.com/ivall/xcl, GPL-2.0-only): console-only CPU instruction decoding/emulation (`crates/darner-loader/src/console_insn.rs`, `console_insn_decode.rs`); to be replaced or removed for GPL-3.0-or-later compatibility
+- NVIDIA Streamline, DLSS, and Reflex are NVIDIA's proprietary libraries loaded at runtime from user-supplied folders
+- Portions of this fork were written with [Claude Code](https://claude.com/claude-code)
 
 ## License
 
-GPL-3.0-or-later, as Darner and foxhound. See [LICENSE](LICENSE); the one file
-that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, matching Darner and foxhound. See [LICENSE](LICENSE); the sole exception is noted in [docs/asset-policy.md](docs/asset-policy.md).
